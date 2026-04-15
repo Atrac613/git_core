@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:crypto/crypto.dart' as crypto;
 
 import 'git_hash_algorithm.dart';
@@ -24,6 +26,16 @@ final class GitObjectId {
     return GitObjectId._(normalized);
   }
 
+  factory GitObjectId.fromBytes(List<int> bytes) {
+    if (bytes.length != 20 && bytes.length != 32) {
+      throw FormatException(
+        'Git object id bytes must be 20 or 32 bytes long.',
+        bytes.length,
+      );
+    }
+    return GitObjectId._(_encodeHex(bytes));
+  }
+
   int get length => hex.length;
 
   GitHashAlgorithm get algorithm {
@@ -46,7 +58,15 @@ final class GitObjectId {
       GitHashAlgorithm.sha1 => crypto.sha1.convert(bytes).bytes,
       GitHashAlgorithm.sha256 => crypto.sha256.convert(bytes).bytes,
     };
-    return GitObjectId._(_encodeHex(digest));
+    return GitObjectId.fromBytes(digest);
+  }
+
+  Uint8List toBytes() {
+    final bytes = <int>[];
+    for (var index = 0; index < hex.length; index += 2) {
+      bytes.add(int.parse(hex.substring(index, index + 2), radix: 16));
+    }
+    return Uint8List.fromList(bytes);
   }
 
   static String _encodeHex(List<int> bytes) {

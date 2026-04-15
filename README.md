@@ -14,7 +14,8 @@ A pure Dart foundation for reading and writing Git repositories and objects.
 
 This package is in the early scaffold stage. The current API focuses on stable
 value objects, repository layout, repository discovery, and loose object
-read/write plus file-based ref storage rather than porcelain commands.
+read/write plus file-based ref storage and commit/tree parsing rather than
+porcelain commands.
 
 ## Initial API
 
@@ -42,7 +43,6 @@ print(head.name);
 
 ## Roadmap
 
-- add commit and tree parsing
 - add packfile support
 
 ## Contributing

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -49,6 +50,17 @@ void main() {
         '8aec4e4876f854f688d0ebfc8f37598f38e5fd6903cccc850ca36591175aeb60',
       );
     });
+
+    test('round-trips raw digest bytes', () {
+      final objectId = GitObjectId.fromHex(
+        '0123456789abcdef0123456789abcdef01234567',
+      );
+
+      expect(
+        GitObjectId.fromBytes(objectId.toBytes()),
+        objectId,
+      );
+    });
   });
 
   group('GitLooseObjectCodec', () {
@@ -96,6 +108,107 @@ void main() {
         ]),
         throwsFormatException,
       );
+    });
+  });
+
+  group('GitTreeCodec', () {
+    test('encodes and decodes tree entries', () {
+      final entry = GitTreeEntry.utf8(
+        mode: '100644',
+        name: 'README.md',
+        objectId: GitObjectId.fromHex(
+          '0123456789abcdef0123456789abcdef01234567',
+        ),
+      );
+
+      final encoded = const GitTreeCodec().encode([entry]);
+      final decoded = const GitTreeCodec().decode(encoded);
+
+      expect(decoded, hasLength(1));
+      expect(decoded.first.mode, '100644');
+      expect(decoded.first.utf8Name, 'README.md');
+      expect(decoded.first.objectId, entry.objectId);
+    });
+
+    test('decodes sha256 tree entries when requested', () {
+      final entry = GitTreeEntry.utf8(
+        mode: '100644',
+        name: 'hello.txt',
+        objectId: GitObjectId.fromHex(
+          '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+        ),
+      );
+
+      final codec = const GitTreeCodec(algorithm: GitHashAlgorithm.sha256);
+      final decoded = codec.decode(codec.encode([entry]));
+
+      expect(decoded.single.objectId, entry.objectId);
+    });
+  });
+
+  group('GitCommitCodec', () {
+    test('decodes a commit object', () {
+      final decoded = const GitCommitCodec().decode(
+        utf8.encode(
+          'tree 0123456789abcdef0123456789abcdef01234567\n'
+          'parent 89abcdef0123456789abcdef0123456789abcdef\n'
+          'author Alice Example <alice@example.com> 1700000000 +0900\n'
+          'committer Bob Example <bob@example.com> 1700000001 +0900\n'
+          '\n'
+          'Initial commit\n',
+        ),
+      );
+
+      expect(
+        decoded.tree,
+        GitObjectId.fromHex('0123456789abcdef0123456789abcdef01234567'),
+      );
+      expect(
+        decoded.parents,
+        [
+          GitObjectId.fromHex('89abcdef0123456789abcdef0123456789abcdef'),
+        ],
+      );
+      expect(decoded.author.name, 'Alice Example');
+      expect(decoded.committer.email, 'bob@example.com');
+      expect(decoded.message, 'Initial commit\n');
+    });
+
+    test('encodes and decodes extra multi-line headers', () {
+      final commit = GitCommit(
+        tree: GitObjectId.fromHex('0123456789abcdef0123456789abcdef01234567'),
+        parents: const [],
+        author: const GitCommitSignature(
+          name: 'Alice Example',
+          email: 'alice@example.com',
+          timestampSeconds: 1700000000,
+          timezoneOffset: '+0900',
+        ),
+        committer: const GitCommitSignature(
+          name: 'Bob Example',
+          email: 'bob@example.com',
+          timestampSeconds: 1700000001,
+          timezoneOffset: '+0900',
+        ),
+        message: 'hello\n',
+        extraHeaders: const [
+          GitCommitHeader('encoding', 'UTF-8'),
+          GitCommitHeader('gpgsig', 'line1\nline2'),
+        ],
+      );
+
+      final decoded = const GitCommitCodec().decode(
+        const GitCommitCodec().encode(commit),
+      );
+
+      expect(decoded.tree, commit.tree);
+      expect(decoded.author.email, commit.author.email);
+      expect(decoded.extraHeaders, hasLength(2));
+      expect(decoded.extraHeaders.first.name, 'encoding');
+      expect(decoded.extraHeaders.first.value, 'UTF-8');
+      expect(decoded.extraHeaders.last.name, 'gpgsig');
+      expect(decoded.extraHeaders.last.value, 'line1\nline2');
+      expect(decoded.message, 'hello\n');
     });
   });
 
