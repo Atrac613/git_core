@@ -12,6 +12,7 @@ topics:
   - dart
 
 dependencies:
+  crypto: ^3.0.0
   path: ^1.9.1
 
 dev_dependencies:

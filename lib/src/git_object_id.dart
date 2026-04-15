@@ -1,3 +1,7 @@
+import 'package:crypto/crypto.dart' as crypto;
+
+import 'git_hash_algorithm.dart';
+
 final class GitObjectId {
   GitObjectId._(this.hex);
 
@@ -22,9 +26,36 @@ final class GitObjectId {
 
   int get length => hex.length;
 
+  GitHashAlgorithm get algorithm {
+    return switch (length) {
+      40 => GitHashAlgorithm.sha1,
+      64 => GitHashAlgorithm.sha256,
+      _ => throw StateError('Unsupported object id length: $length'),
+    };
+  }
+
   bool get isSha1 => length == 40;
 
   bool get isSha256 => length == 64;
+
+  static GitObjectId compute(
+    List<int> bytes, {
+    GitHashAlgorithm algorithm = GitHashAlgorithm.sha1,
+  }) {
+    final digest = switch (algorithm) {
+      GitHashAlgorithm.sha1 => crypto.sha1.convert(bytes).bytes,
+      GitHashAlgorithm.sha256 => crypto.sha256.convert(bytes).bytes,
+    };
+    return GitObjectId._(_encodeHex(digest));
+  }
+
+  static String _encodeHex(List<int> bytes) {
+    final buffer = StringBuffer();
+    for (final byte in bytes) {
+      buffer.write(byte.toRadixString(16).padLeft(2, '0'));
+    }
+    return buffer.toString();
+  }
 
   @override
   bool operator ==(Object other) {

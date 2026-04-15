@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:git_core/git_core.dart';
 import 'package:path/path.dart' as p;
@@ -27,6 +28,72 @@ void main() {
     test('rejects malformed values', () {
       expect(
         () => GitObjectId.fromHex('not-a-valid-oid'),
+        throwsFormatException,
+      );
+    });
+
+    test('computes SHA-1 ids from loose object bytes', () {
+      final object = GitObject.blob('hello'.codeUnits);
+
+      expect(
+        object.id().hex,
+        'b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0',
+      );
+    });
+
+    test('computes SHA-256 ids from loose object bytes', () {
+      final object = GitObject.blob('hello'.codeUnits);
+
+      expect(
+        object.id(algorithm: GitHashAlgorithm.sha256).hex,
+        '8aec4e4876f854f688d0ebfc8f37598f38e5fd6903cccc850ca36591175aeb60',
+      );
+    });
+  });
+
+  group('GitLooseObjectCodec', () {
+    test('encodes a loose object header and payload', () {
+      final object = GitObject.blob('hello'.codeUnits);
+      final encoded = const GitLooseObjectCodec().encode(object);
+
+      expect(
+        encoded,
+        orderedEquals(
+          Uint8List.fromList([
+            ...'blob 5'.codeUnits,
+            0,
+            ...'hello'.codeUnits,
+          ]),
+        ),
+      );
+    });
+
+    test('decodes a loose object header and payload', () {
+      final decoded = const GitLooseObjectCodec().decode([
+        ...'commit 11'.codeUnits,
+        0,
+        ...'hello world'.codeUnits,
+      ]);
+
+      expect(decoded.type, GitObjectType.commit);
+      expect(decoded.size, 11);
+      expect(decoded.bytes, orderedEquals('hello world'.codeUnits));
+    });
+
+    test('rejects malformed headers', () {
+      expect(
+        () => const GitLooseObjectCodec().decode('blob 5hello'.codeUnits),
+        throwsFormatException,
+      );
+    });
+
+    test('rejects size mismatches', () {
+      expect(
+        () => const GitLooseObjectCodec().decode([
+          ...'blob 3'.codeUnits,
+          0,
+          ...'hello'.codeUnits,
+        ]),
         throwsFormatException,
       );
     });
