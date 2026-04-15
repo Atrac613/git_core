@@ -243,6 +243,38 @@ void main() {
 
       expect(repository, isNull);
     });
+
+    test('writes and reads a loose object in a work tree repository', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final object = GitObject.blob('hello'.codeUnits);
+
+      final objectId = await repository.writeLooseObject(object);
+      final objectPath = repository.resolveLooseObjectPath(objectId);
+      final restored = await repository.readLooseObject(objectId);
+
+      expect(objectId.hex, 'b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0');
+      expect(await File(objectPath).exists(), isTrue);
+      expect(restored, isNotNull);
+      expect(restored!.type, GitObjectType.blob);
+      expect(restored.bytes, orderedEquals('hello'.codeUnits));
+    });
+
+    test('returns null when a loose object file does not exist', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final missingObjectId = GitObjectId.fromHex(
+        '0123456789abcdef0123456789abcdef01234567',
+      );
+
+      final restored = await repository.readLooseObject(missingObjectId);
+
+      expect(restored, isNull);
+    });
   });
 
   group('GitReference', () {
@@ -270,4 +302,25 @@ void main() {
       expect(reference.name, 'HEAD');
     });
   });
+}
+
+Future<({GitRepository repository, Directory workTree})>
+    _createWorkTreeRepository() async {
+  final tempDirectory = await Directory.systemTemp.createTemp(
+    'git_core_repo_fixture_',
+  );
+  await _createRepositoryLayout(p.join(tempDirectory.path, '.git'));
+  return (
+    repository: GitRepository.workTree(tempDirectory.path),
+    workTree: tempDirectory,
+  );
+}
+
+Future<void> _createRepositoryLayout(String gitDirectoryPath) async {
+  final gitDirectory = Directory(gitDirectoryPath);
+  await Directory(p.join(gitDirectory.path, 'objects')).create(recursive: true);
+  await Directory(p.join(gitDirectory.path, 'refs')).create(recursive: true);
+  await File(p.join(gitDirectory.path, 'HEAD')).writeAsString(
+    'ref: refs/heads/main\n',
+  );
 }

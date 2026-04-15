@@ -2,6 +2,11 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import 'git_hash_algorithm.dart';
+import 'git_loose_object_codec.dart';
+import 'git_object.dart';
+import 'git_object_id.dart';
+
 final class GitRepository {
   GitRepository._({
     required this.path,
@@ -37,6 +42,12 @@ final class GitRepository {
 
   String get referenceDirectoryPath => p.join(gitDirectoryPath, 'refs');
 
+  String resolveLooseObjectPath(GitObjectId objectId) {
+    final directoryName = objectId.hex.substring(0, 2);
+    final fileName = objectId.hex.substring(2);
+    return p.join(objectDirectoryPath, directoryName, fileName);
+  }
+
   static Future<GitRepository?> discover(String startPath) async {
     var currentPath = p.normalize(p.absolute(_normalizePath(startPath)));
 
@@ -64,6 +75,38 @@ final class GitRepository {
     final objectsExist = await Directory(objectDirectoryPath).exists();
     final refsExist = await Directory(referenceDirectoryPath).exists();
     return headExists && objectsExist && refsExist;
+  }
+
+  Future<GitObject?> readLooseObject(
+    GitObjectId objectId, {
+    GitLooseObjectCodec codec = const GitLooseObjectCodec(),
+  }) async {
+    final objectFile = File(resolveLooseObjectPath(objectId));
+    if (!await objectFile.exists()) {
+      return null;
+    }
+
+    final compressedBytes = await objectFile.readAsBytes();
+    final rawBytes = zlib.decode(compressedBytes);
+    return codec.decode(rawBytes);
+  }
+
+  Future<GitObjectId> writeLooseObject(
+    GitObject object, {
+    GitHashAlgorithm algorithm = GitHashAlgorithm.sha1,
+    GitLooseObjectCodec codec = const GitLooseObjectCodec(),
+  }) async {
+    final objectId = object.id(algorithm: algorithm);
+    final objectFile = File(resolveLooseObjectPath(objectId));
+    if (await objectFile.exists()) {
+      return objectId;
+    }
+
+    await objectFile.parent.create(recursive: true);
+    final rawBytes = codec.encode(object);
+    final compressedBytes = zlib.encode(rawBytes);
+    await objectFile.writeAsBytes(compressedBytes, flush: true);
+    return objectId;
   }
 
   String resolveReferencePath(String referenceName) {
