@@ -275,6 +275,103 @@ void main() {
 
       expect(restored, isNull);
     });
+
+    test('writes and reads a direct reference', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final objectId = GitObjectId.fromHex(
+        '0123456789abcdef0123456789abcdef01234567',
+      );
+      final reference = GitReference.direct('refs/heads/main', objectId);
+
+      await repository.writeReference(reference);
+      final restored = await repository.readReference('refs/heads/main');
+
+      expect(restored, isNotNull);
+      expect(restored!.isDirect, isTrue);
+      expect(restored.objectId, objectId);
+    });
+
+    test('writes and reads a symbolic reference', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final reference = GitReference.symbolic('HEAD', 'refs/heads/main');
+
+      await repository.writeReference(reference);
+      final restored = await repository.readReference('HEAD');
+
+      expect(restored, isNotNull);
+      expect(restored!.isSymbolic, isTrue);
+      expect(restored.targetReferenceName, 'refs/heads/main');
+    });
+
+    test('resolves a symbolic reference chain to an object id', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final objectId = GitObjectId.fromHex(
+        '0123456789abcdef0123456789abcdef01234567',
+      );
+
+      await repository.writeReference(
+        GitReference.direct('refs/heads/main', objectId),
+      );
+      await repository.writeReference(
+        GitReference.symbolic('HEAD', 'refs/heads/main'),
+      );
+
+      final resolved = await repository.resolveReferenceObjectId('HEAD');
+
+      expect(resolved, objectId);
+    });
+
+    test('deletes a stored reference', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await repository.writeReference(
+        GitReference.symbolic('HEAD', 'refs/heads/main'),
+      );
+
+      final deleted = await repository.deleteReference('HEAD');
+      final restored = await repository.readReference('HEAD');
+
+      expect(deleted, isTrue);
+      expect(restored, isNull);
+    });
+
+    test('returns false when deleting a missing reference', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+
+      expect(await repository.deleteReference('refs/heads/missing'), isFalse);
+    });
+
+    test('detects symbolic reference cycles during resolution', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await repository.writeReference(
+        GitReference.symbolic('HEAD', 'refs/heads/main'),
+      );
+      await repository.writeReference(
+        GitReference.symbolic('refs/heads/main', 'HEAD'),
+      );
+
+      expect(
+        repository.resolveReferenceObjectId('HEAD'),
+        throwsStateError,
+      );
+    });
   });
 
   group('GitReference', () {

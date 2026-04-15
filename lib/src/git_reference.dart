@@ -41,7 +41,10 @@ final class GitReference {
   }
 
   factory GitReference.symbolic(String name, String referenceName) {
-    return GitReference(name, GitSymbolicReferenceTarget(referenceName));
+    return GitReference(
+      name,
+      GitSymbolicReferenceTarget(_validateName(referenceName)),
+    );
   }
 
   final String name;
@@ -50,6 +53,37 @@ final class GitReference {
   bool get isDirect => target is GitDirectReferenceTarget;
 
   bool get isSymbolic => target is GitSymbolicReferenceTarget;
+
+  GitObjectId? get objectId {
+    return switch (target) {
+      GitDirectReferenceTarget(:final objectId) => objectId,
+      _ => null,
+    };
+  }
+
+  String? get targetReferenceName {
+    return switch (target) {
+      GitSymbolicReferenceTarget(:final referenceName) => referenceName,
+      _ => null,
+    };
+  }
+
+  String get storageValue {
+    return switch (target) {
+      GitDirectReferenceTarget(:final objectId) => objectId.hex,
+      GitSymbolicReferenceTarget(:final referenceName) => 'ref: $referenceName',
+    };
+  }
+
+  factory GitReference.fromStorageValue(String name, String value) {
+    final normalizedValue = value.trim();
+    if (normalizedValue.startsWith('ref:')) {
+      final referenceName = normalizedValue.substring('ref:'.length).trim();
+      return GitReference.symbolic(name, referenceName);
+    }
+
+    return GitReference.direct(name, GitObjectId.fromHex(normalizedValue));
+  }
 
   static String _validateName(String value) {
     final trimmed = value.trim();

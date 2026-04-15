@@ -6,6 +6,7 @@ import 'git_hash_algorithm.dart';
 import 'git_loose_object_codec.dart';
 import 'git_object.dart';
 import 'git_object_id.dart';
+import 'git_reference.dart';
 
 final class GitRepository {
   GitRepository._({
@@ -109,6 +110,37 @@ final class GitRepository {
     return objectId;
   }
 
+  Future<GitReference?> readReference(String referenceName) async {
+    final referenceFile = File(resolveReferencePath(referenceName));
+    if (!await referenceFile.exists()) {
+      return null;
+    }
+
+    final contents = await referenceFile.readAsString();
+    return GitReference.fromStorageValue(referenceName, contents);
+  }
+
+  Future<void> writeReference(GitReference reference) async {
+    final referenceFile = File(resolveReferencePath(reference.name));
+    await referenceFile.parent.create(recursive: true);
+    await referenceFile.writeAsString('${reference.storageValue}\n',
+        flush: true);
+  }
+
+  Future<bool> deleteReference(String referenceName) async {
+    final referenceFile = File(resolveReferencePath(referenceName));
+    if (!await referenceFile.exists()) {
+      return false;
+    }
+
+    await referenceFile.delete();
+    return true;
+  }
+
+  Future<GitObjectId?> resolveReferenceObjectId(String referenceName) {
+    return _resolveReferenceObjectId(referenceName, <String>{});
+  }
+
   String resolveReferencePath(String referenceName) {
     final normalized = referenceName.trim();
     if (normalized.isEmpty) {
@@ -119,6 +151,30 @@ final class GitRepository {
       );
     }
     return p.join(gitDirectoryPath, normalized);
+  }
+
+  Future<GitObjectId?> _resolveReferenceObjectId(
+    String referenceName,
+    Set<String> visitedReferences,
+  ) async {
+    final normalizedReferenceName = referenceName.trim();
+    if (!visitedReferences.add(normalizedReferenceName)) {
+      throw StateError(
+        'Detected a symbolic reference cycle at $normalizedReferenceName.',
+      );
+    }
+
+    final reference = await readReference(normalizedReferenceName);
+    if (reference == null) {
+      return null;
+    }
+
+    switch (reference.target) {
+      case GitDirectReferenceTarget(:final objectId):
+        return objectId;
+      case GitSymbolicReferenceTarget(:final referenceName):
+        return _resolveReferenceObjectId(referenceName, visitedReferences);
+    }
   }
 
   static Future<GitRepository?> _discoverWorkTree(String workTreePath) async {
