@@ -12,6 +12,7 @@ topics:
   - dart
 
 dependencies:
+  archive: ^4.0.0
   crypto: ^3.0.0
   path: ^1.9.1
 

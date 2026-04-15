@@ -212,6 +212,95 @@ void main() {
     });
   });
 
+  group('GitPackCodec', () {
+    test('encodes and decodes a pack with non-delta objects', () {
+      final pack = GitPack(
+        entries: [
+          GitPackObjectEntry(GitObject.blob('hello'.codeUnits)),
+          GitPackObjectEntry(
+              GitObject.commit('tree deadbeef\n\nmsg\n'.codeUnits)),
+        ],
+      );
+
+      final encoded = const GitPackCodec().encode(pack);
+      final decoded = const GitPackCodec().decode(encoded);
+
+      expect(decoded.version, 2);
+      expect(decoded.checksumAlgorithm, GitHashAlgorithm.sha1);
+      expect(decoded.checksum, isNotNull);
+      expect(decoded.entries, hasLength(2));
+      expect(
+        (decoded.entries.first as GitPackObjectEntry).object.bytes,
+        orderedEquals('hello'.codeUnits),
+      );
+      expect(
+        (decoded.entries.last as GitPackObjectEntry).object.type,
+        GitObjectType.commit,
+      );
+    });
+
+    test('encodes and decodes delta pack entries', () {
+      final pack = GitPack(
+        entries: [
+          GitPackOffsetDeltaEntry(
+            baseOffsetDistance: 12,
+            deltaBytes: [3, 5, 0x91, 3, 2, ...'lo'.codeUnits],
+            objectSize: 5,
+          ),
+          GitPackReferenceDeltaEntry(
+            baseObjectId: GitObjectId.fromHex(
+              '0123456789abcdef0123456789abcdef01234567',
+            ),
+            deltaBytes: [3, 5, 0x91, 3, 2, ...'lo'.codeUnits],
+            objectSize: 5,
+          ),
+        ],
+      );
+
+      final decoded = const GitPackCodec().decode(
+        const GitPackCodec().encode(pack),
+      );
+
+      expect(decoded.entries, hasLength(2));
+
+      final offsetDelta = decoded.entries.first as GitPackOffsetDeltaEntry;
+      expect(offsetDelta.baseOffsetDistance, 12);
+      expect(
+        offsetDelta.deltaBytes,
+        orderedEquals([3, 5, 0x91, 3, 2, ...'lo'.codeUnits]),
+      );
+
+      final referenceDelta = decoded.entries.last as GitPackReferenceDeltaEntry;
+      expect(
+        referenceDelta.baseObjectId,
+        GitObjectId.fromHex('0123456789abcdef0123456789abcdef01234567'),
+      );
+      expect(
+        referenceDelta.deltaBytes,
+        orderedEquals([3, 5, 0x91, 3, 2, ...'lo'.codeUnits]),
+      );
+    });
+
+    test('supports sha256 pack checksums', () {
+      final pack = GitPack(
+        checksumAlgorithm: GitHashAlgorithm.sha256,
+        entries: [
+          GitPackObjectEntry(GitObject.blob('hello'.codeUnits)),
+        ],
+      );
+
+      final decoded = const GitPackCodec(
+        checksumAlgorithm: GitHashAlgorithm.sha256,
+      ).decode(
+        const GitPackCodec(checksumAlgorithm: GitHashAlgorithm.sha256)
+            .encode(pack),
+      );
+
+      expect(decoded.checksumAlgorithm, GitHashAlgorithm.sha256);
+      expect(decoded.checksum!.isSha256, isTrue);
+    });
+  });
+
   group('GitRepository', () {
     test('builds work tree layout paths', () {
       final repository = GitRepository.workTree('/tmp/example');
