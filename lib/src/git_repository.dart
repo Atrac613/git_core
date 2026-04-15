@@ -1,3 +1,7 @@
+import 'dart:io';
+
+import 'package:path/path.dart' as p;
+
 final class GitRepository {
   GitRepository._({
     required this.path,
@@ -9,7 +13,7 @@ final class GitRepository {
     final normalized = _normalizePath(path);
     return GitRepository._(
       path: normalized,
-      gitDirectoryPath: _join(normalized, '.git'),
+      gitDirectoryPath: p.join(normalized, '.git'),
       bare: false,
     );
   }
@@ -27,9 +31,40 @@ final class GitRepository {
   final String gitDirectoryPath;
   final bool bare;
 
-  String get objectDirectoryPath => _join(gitDirectoryPath, 'objects');
+  String get headFilePath => p.join(gitDirectoryPath, 'HEAD');
 
-  String get referenceDirectoryPath => _join(gitDirectoryPath, 'refs');
+  String get objectDirectoryPath => p.join(gitDirectoryPath, 'objects');
+
+  String get referenceDirectoryPath => p.join(gitDirectoryPath, 'refs');
+
+  static Future<GitRepository?> discover(String startPath) async {
+    var currentPath = p.normalize(p.absolute(_normalizePath(startPath)));
+
+    while (true) {
+      final workTreeRepository = await _discoverWorkTree(currentPath);
+      if (workTreeRepository != null) {
+        return workTreeRepository;
+      }
+
+      final bareRepository = await _discoverBare(currentPath);
+      if (bareRepository != null) {
+        return bareRepository;
+      }
+
+      final parentPath = p.dirname(currentPath);
+      if (parentPath == currentPath) {
+        return null;
+      }
+      currentPath = parentPath;
+    }
+  }
+
+  Future<bool> isValid() async {
+    final headExists = await File(headFilePath).exists();
+    final objectsExist = await Directory(objectDirectoryPath).exists();
+    final refsExist = await Directory(referenceDirectoryPath).exists();
+    return headExists && objectsExist && refsExist;
+  }
 
   String resolveReferencePath(String referenceName) {
     final normalized = referenceName.trim();
@@ -40,7 +75,68 @@ final class GitRepository {
         'Reference name must not be empty.',
       );
     }
-    return _join(gitDirectoryPath, normalized);
+    return p.join(gitDirectoryPath, normalized);
+  }
+
+  static Future<GitRepository?> _discoverWorkTree(String workTreePath) async {
+    final gitDirectory = Directory(p.join(workTreePath, '.git'));
+    if (await gitDirectory.exists()) {
+      final repository = GitRepository._(
+        path: workTreePath,
+        gitDirectoryPath: p.normalize(p.absolute(gitDirectory.path)),
+        bare: false,
+      );
+      if (await repository.isValid()) {
+        return repository;
+      }
+    }
+
+    final gitFile = File(p.join(workTreePath, '.git'));
+    if (await gitFile.exists()) {
+      final resolvedGitDirectoryPath = await _resolveGitDirectoryPath(gitFile);
+      if (resolvedGitDirectoryPath != null) {
+        final repository = GitRepository._(
+          path: workTreePath,
+          gitDirectoryPath: resolvedGitDirectoryPath,
+          bare: false,
+        );
+        if (await repository.isValid()) {
+          return repository;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  static Future<GitRepository?> _discoverBare(String repositoryPath) async {
+    final repository = GitRepository.bare(repositoryPath);
+    if (await repository.isValid()) {
+      return repository;
+    }
+    return null;
+  }
+
+  static Future<String?> _resolveGitDirectoryPath(File gitFile) async {
+    final lines = await gitFile.readAsLines();
+    if (lines.isEmpty) {
+      return null;
+    }
+
+    final firstLine = lines.first.trim();
+    if (!firstLine.startsWith('gitdir:')) {
+      return null;
+    }
+
+    final rawPath = firstLine.substring('gitdir:'.length).trim();
+    if (rawPath.isEmpty) {
+      return null;
+    }
+
+    final resolvedPath = p.isAbsolute(rawPath)
+        ? rawPath
+        : p.join(p.dirname(gitFile.path), rawPath);
+    return p.normalize(p.absolute(resolvedPath));
   }
 
   static String _normalizePath(String value) {
@@ -48,16 +144,6 @@ final class GitRepository {
     if (trimmed.isEmpty) {
       throw ArgumentError.value(value, 'path', 'Path must not be empty.');
     }
-    if (trimmed.length > 1 && trimmed.endsWith('/')) {
-      return trimmed.substring(0, trimmed.length - 1);
-    }
-    return trimmed;
-  }
-
-  static String _join(String base, String child) {
-    if (base.endsWith('/')) {
-      return '$base$child';
-    }
-    return '$base/$child';
+    return p.normalize(trimmed);
   }
 }

@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:git_core/git_core.dart';
+import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
 
 void main() {
@@ -35,6 +38,7 @@ void main() {
 
       expect(repository.bare, isFalse);
       expect(repository.gitDirectoryPath, '/tmp/example/.git');
+      expect(repository.headFilePath, '/tmp/example/.git/HEAD');
       expect(repository.objectDirectoryPath, '/tmp/example/.git/objects');
       expect(repository.referenceDirectoryPath, '/tmp/example/.git/refs');
     });
@@ -45,6 +49,132 @@ void main() {
       expect(repository.bare, isTrue);
       expect(repository.gitDirectoryPath, '/tmp/example.git');
       expect(repository.objectDirectoryPath, '/tmp/example.git/objects');
+    });
+
+    test('validates repository layout', () async {
+      final tempDirectory = await Directory.systemTemp.createTemp(
+        'git_core_repo_valid_',
+      );
+      addTearDown(() => tempDirectory.delete(recursive: true));
+
+      final gitDirectory = Directory(p.join(tempDirectory.path, '.git'));
+      await Directory(p.join(gitDirectory.path, 'objects')).create(
+        recursive: true,
+      );
+      await Directory(p.join(gitDirectory.path, 'refs')).create(
+        recursive: true,
+      );
+      await File(p.join(gitDirectory.path, 'HEAD')).writeAsString(
+        'ref: refs/heads/main\n',
+      );
+
+      final repository = GitRepository.workTree(tempDirectory.path);
+
+      expect(await repository.isValid(), isTrue);
+    });
+
+    test('discovers a work tree repository from a nested directory', () async {
+      final tempDirectory = await Directory.systemTemp.createTemp(
+        'git_core_repo_discover_',
+      );
+      addTearDown(() => tempDirectory.delete(recursive: true));
+
+      final gitDirectory = Directory(p.join(tempDirectory.path, '.git'));
+      await Directory(p.join(gitDirectory.path, 'objects')).create(
+        recursive: true,
+      );
+      await Directory(p.join(gitDirectory.path, 'refs')).create(
+        recursive: true,
+      );
+      await File(p.join(gitDirectory.path, 'HEAD')).writeAsString(
+        'ref: refs/heads/main\n',
+      );
+
+      final nestedDirectory = await Directory(
+        p.join(tempDirectory.path, 'lib', 'src'),
+      ).create(recursive: true);
+
+      final repository = await GitRepository.discover(nestedDirectory.path);
+
+      expect(repository, isNotNull);
+      expect(repository!.bare, isFalse);
+      expect(repository.path, p.normalize(p.absolute(tempDirectory.path)));
+      expect(
+        repository.gitDirectoryPath,
+        p.join(p.normalize(p.absolute(tempDirectory.path)), '.git'),
+      );
+    });
+
+    test('discovers a bare repository', () async {
+      final bareDirectory = await Directory.systemTemp.createTemp(
+        'git_core_bare_repo_',
+      );
+      addTearDown(() => bareDirectory.delete(recursive: true));
+
+      await Directory(p.join(bareDirectory.path, 'objects')).create(
+        recursive: true,
+      );
+      await Directory(p.join(bareDirectory.path, 'refs')).create(
+        recursive: true,
+      );
+      await File(p.join(bareDirectory.path, 'HEAD')).writeAsString(
+        'ref: refs/heads/main\n',
+      );
+
+      final repository = await GitRepository.discover(bareDirectory.path);
+
+      expect(repository, isNotNull);
+      expect(repository!.bare, isTrue);
+      expect(repository.path, p.normalize(bareDirectory.path));
+    });
+
+    test('discovers a linked work tree through a .git file', () async {
+      final tempDirectory = await Directory.systemTemp.createTemp(
+        'git_core_linked_worktree_',
+      );
+      addTearDown(() => tempDirectory.delete(recursive: true));
+
+      final workTree = await Directory(
+        p.join(tempDirectory.path, 'worktree'),
+      ).create();
+      final actualGitDirectory = await Directory(
+        p.join(tempDirectory.path, 'shared', 'main.git'),
+      ).create(recursive: true);
+
+      await Directory(p.join(actualGitDirectory.path, 'objects')).create();
+      await Directory(p.join(actualGitDirectory.path, 'refs')).create();
+      await File(p.join(actualGitDirectory.path, 'HEAD')).writeAsString(
+        'ref: refs/heads/main\n',
+      );
+
+      final relativeGitPath = p.relative(
+        actualGitDirectory.path,
+        from: workTree.path,
+      );
+      await File(p.join(workTree.path, '.git')).writeAsString(
+        'gitdir: $relativeGitPath\n',
+      );
+
+      final repository = await GitRepository.discover(workTree.path);
+
+      expect(repository, isNotNull);
+      expect(repository!.bare, isFalse);
+      expect(repository.path, p.normalize(p.absolute(workTree.path)));
+      expect(
+        repository.gitDirectoryPath,
+        p.normalize(p.absolute(actualGitDirectory.path)),
+      );
+    });
+
+    test('returns null when no repository is found', () async {
+      final tempDirectory = await Directory.systemTemp.createTemp(
+        'git_core_missing_repo_',
+      );
+      addTearDown(() => tempDirectory.delete(recursive: true));
+
+      final repository = await GitRepository.discover(tempDirectory.path);
+
+      expect(repository, isNull);
     });
   });
 
