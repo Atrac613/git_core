@@ -1,5 +1,7 @@
 export 'src/git_commit.dart';
 export 'src/git_commit_codec.dart';
+export 'src/git_delta.dart';
+export 'src/git_delta_codec.dart';
 export 'src/git_hash_algorithm.dart';
 export 'src/git_loose_object_codec.dart';
 export 'src/git_object.dart';

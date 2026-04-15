@@ -212,6 +212,46 @@ void main() {
     });
   });
 
+  group('GitDeltaCodec', () {
+    test('encodes and decodes delta instructions', () {
+      final delta = GitDelta(
+        baseSize: 5,
+        resultSize: 11,
+        instructions: [
+          const GitDeltaCopyInstruction(offset: 0, size: 5),
+          GitDeltaInsertInstruction(' world'.codeUnits),
+        ],
+      );
+
+      final codec = const GitDeltaCodec();
+      final decoded = codec.decode(codec.encode(delta));
+
+      expect(decoded.baseSize, 5);
+      expect(decoded.resultSize, 11);
+      expect(decoded.instructions, hasLength(2));
+      expect(decoded.instructions.first, isA<GitDeltaCopyInstruction>());
+      expect(decoded.instructions.last, isA<GitDeltaInsertInstruction>());
+    });
+
+    test('applies delta instructions to reconstruct an object', () {
+      final deltaBytes = const GitDeltaCodec().encode(
+        GitDelta(
+          baseSize: 5,
+          resultSize: 11,
+          instructions: [
+            const GitDeltaCopyInstruction(offset: 0, size: 5),
+            GitDeltaInsertInstruction(' world'.codeUnits),
+          ],
+        ),
+      );
+
+      final restored =
+          const GitDeltaCodec().apply('hello'.codeUnits, deltaBytes);
+
+      expect(restored, orderedEquals('hello world'.codeUnits));
+    });
+  });
+
   group('GitPackCodec', () {
     test('encodes and decodes a pack with non-delta objects', () {
       final pack = GitPack(
@@ -240,19 +280,30 @@ void main() {
     });
 
     test('encodes and decodes delta pack entries', () {
+      final deltaBytes = const GitDeltaCodec().encode(
+        GitDelta(
+          baseSize: 5,
+          resultSize: 11,
+          instructions: [
+            const GitDeltaCopyInstruction(offset: 0, size: 5),
+            GitDeltaInsertInstruction(' world'.codeUnits),
+          ],
+        ),
+      );
+
       final pack = GitPack(
         entries: [
           GitPackOffsetDeltaEntry(
             baseOffsetDistance: 12,
-            deltaBytes: [3, 5, 0x91, 3, 2, ...'lo'.codeUnits],
-            objectSize: 5,
+            deltaBytes: deltaBytes,
+            objectSize: 11,
           ),
           GitPackReferenceDeltaEntry(
             baseObjectId: GitObjectId.fromHex(
               '0123456789abcdef0123456789abcdef01234567',
             ),
-            deltaBytes: [3, 5, 0x91, 3, 2, ...'lo'.codeUnits],
-            objectSize: 5,
+            deltaBytes: deltaBytes,
+            objectSize: 11,
           ),
         ],
       );
@@ -267,7 +318,11 @@ void main() {
       expect(offsetDelta.baseOffsetDistance, 12);
       expect(
         offsetDelta.deltaBytes,
-        orderedEquals([3, 5, 0x91, 3, 2, ...'lo'.codeUnits]),
+        orderedEquals(deltaBytes),
+      );
+      expect(
+        const GitDeltaCodec().apply('hello'.codeUnits, offsetDelta.deltaBytes),
+        orderedEquals('hello world'.codeUnits),
       );
 
       final referenceDelta = decoded.entries.last as GitPackReferenceDeltaEntry;
@@ -277,7 +332,7 @@ void main() {
       );
       expect(
         referenceDelta.deltaBytes,
-        orderedEquals([3, 5, 0x91, 3, 2, ...'lo'.codeUnits]),
+        orderedEquals(deltaBytes),
       );
     });
 
