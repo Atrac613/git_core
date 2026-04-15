@@ -1,0 +1,17 @@
+# Format:
+# <type>(<scope>)!: <short summary>
+#
+# Rules:
+# - Write in English.
+# - Use the imperative mood: add, fix, refactor, remove.
+# - Keep the summary short and do not end it with a period.
+# - Use ! for breaking changes.
+# - Add a body when context or rationale would help reviewers.
+# - Add BREAKING CHANGE: in the footer when migration is needed.
+#
+# Examples:
+# feat(objects): add loose object header parser
+# fix(refs): resolve symbolic HEAD during lookup
+#
+
+

@@ -1,0 +1,7 @@
+.dart_tool/
+.packages
+build/
+coverage/
+
+# Generated for applications; usually not committed for libraries.
+pubspec.lock

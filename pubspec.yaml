@@ -1,0 +1,16 @@
+name: git_core
+description: A pure Dart foundation for reading and writing Git repositories and objects.
+version: 0.1.0-dev.1
+publish_to: none
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+
+topics:
+  - git
+  - vcs
+  - dart
+
+dev_dependencies:
+  lints: ^5.0.0
+  test: ^1.25.0
