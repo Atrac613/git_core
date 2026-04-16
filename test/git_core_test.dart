@@ -2604,6 +2604,132 @@ void main() {
       );
     });
 
+    test('fetches branches from a configured filesystem remote', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createWorkTreeRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.workTree.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      final remoteRepository = remoteFixture.repository;
+      final remoteReadme =
+          File(p.join(remoteFixture.workTree.path, 'README.md'));
+
+      await remoteReadme.writeAsString('base\n');
+      await remoteRepository.add(['README.md']);
+      final baseCommitId = await remoteRepository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+      await remoteRepository.branch('feature');
+
+      await remoteReadme.writeAsString('feature\n');
+      final featureIndex = await remoteRepository.add(['README.md']);
+      final featureCommitId = await remoteRepository.commitIndex(
+        featureIndex,
+        author: _signature(1700000100),
+        message: 'Feature commit\n',
+        referenceName: 'refs/heads/feature',
+        parents: [baseCommitId],
+      );
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.workTree.path,
+        ),
+      );
+
+      final firstFetch = await localRepository.fetch('origin');
+      final secondFetch = await localRepository.fetch('origin');
+      final trackedReferences =
+          await localRepository.remoteReferences('origin');
+
+      expect(firstFetch.remoteName, 'origin');
+      expect(firstFetch.remoteUrl, remoteFixture.workTree.path);
+      expect(
+        firstFetch.references
+            .map((reference) => reference.destinationReferenceName),
+        orderedEquals([
+          'refs/remotes/origin/feature',
+          'refs/remotes/origin/main',
+        ]),
+      );
+      expect(
+        firstFetch.references.map((reference) => reference.status),
+        everyElement(GitFetchReferenceStatus.updated),
+      );
+      expect(firstFetch.objectsFetched, greaterThan(0));
+      expect(
+        trackedReferences.map((reference) => reference.referenceName),
+        orderedEquals([
+          'refs/remotes/origin/feature',
+          'refs/remotes/origin/main',
+        ]),
+      );
+      expect(
+        trackedReferences
+            .firstWhere((reference) => reference.name == 'feature')
+            .objectId,
+        featureCommitId,
+      );
+      expect(
+        trackedReferences
+            .firstWhere((reference) => reference.name == 'main')
+            .objectId,
+        baseCommitId,
+      );
+      expect(
+        (await localRepository.show('refs/remotes/origin/feature'))?.type,
+        GitObjectType.commit,
+      );
+      expect(
+        secondFetch.references.map((reference) => reference.status),
+        everyElement(GitFetchReferenceStatus.upToDate),
+      );
+      expect(secondFetch.objectsFetched, 0);
+    });
+
+    test('supports dry-run fetches without writing refs or objects', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createWorkTreeRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.workTree.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      final remoteRepository = remoteFixture.repository;
+      final remoteReadme =
+          File(p.join(remoteFixture.workTree.path, 'README.md'));
+
+      await remoteReadme.writeAsString('hello\n');
+      await remoteRepository.add(['README.md']);
+      final commitId = await remoteRepository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.workTree.path,
+        ),
+      );
+
+      final result = await localRepository.fetch(
+        'origin',
+        dryRun: true,
+      );
+
+      expect(result.dryRun, isTrue);
+      expect(result.references, hasLength(1));
+      expect(result.references.single.destinationReferenceName,
+          'refs/remotes/origin/main');
+      expect(result.references.single.status, GitFetchReferenceStatus.updated);
+      expect(result.objectsFetched, greaterThan(0));
+      expect(await localRepository.remoteReferences('origin'), isEmpty);
+      expect(await localRepository.readLooseObject(commitId), isNull);
+    });
+
     test('creates a linked worktree with a new branch', () async {
       final rootDirectory = await Directory.systemTemp.createTemp(
         'git_core_worktree_add_',

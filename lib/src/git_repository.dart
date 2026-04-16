@@ -11,6 +11,7 @@ import 'git_commit_codec.dart';
 import 'git_checkout.dart';
 import 'git_diff.dart';
 import 'git_diff_codec.dart';
+import 'git_fetch.dart';
 import 'git_index.dart';
 import 'git_index_codec.dart';
 import 'git_ignore.dart';
@@ -370,6 +371,90 @@ final class GitRepository {
     final normalizedName = _normalizeRemoteReferenceName(name);
     return deleteReference(
         'refs/remotes/$normalizedRemoteName/$normalizedName');
+  }
+
+  Future<GitFetchResult> fetch(
+    String remoteName, {
+    bool dryRun = false,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitTreeCodec? treeCodec,
+  }) async {
+    final normalizedRemoteName = _normalizeRemoteName(remoteName);
+    final configuredRemote = await remote(normalizedRemoteName);
+    if (configuredRemote == null) {
+      throw StateError('Remote is not configured: $normalizedRemoteName.');
+    }
+
+    final remoteRepository = await _openFilesystemRemoteRepository(
+      configuredRemote.url,
+    );
+    final mappings = await _expandFetchRefSpecs(
+      configuredRemote.fetchRefSpecs,
+      remoteRepository,
+    );
+    final commitCache = <GitObjectId, GitCommit>{};
+    final fetchedReferences = <GitFetchedReference>[];
+
+    for (final mapping in mappings) {
+      final objectsFetched = await _copyReachableObjectsFromRepository(
+        remoteRepository,
+        mapping.objectId,
+        dryRun: dryRun,
+        commitCodec: commitCodec,
+        treeCodec: treeCodec,
+      );
+      final previousObjectId = await resolveReferenceObjectId(
+        mapping.destinationReferenceName,
+      );
+      final canFastForward = previousObjectId == null ||
+          previousObjectId == mapping.objectId ||
+          await _canFastForwardFetchedReference(
+            previousObjectId,
+            mapping.objectId,
+            remoteRepository: remoteRepository,
+            commitCodec: commitCodec,
+            cache: commitCache,
+          );
+      final forcedUpdate = previousObjectId != null &&
+          previousObjectId != mapping.objectId &&
+          !canFastForward;
+
+      late final GitFetchReferenceStatus status;
+      if (previousObjectId == mapping.objectId) {
+        status = GitFetchReferenceStatus.upToDate;
+      } else if (!mapping.force && forcedUpdate) {
+        status = GitFetchReferenceStatus.rejected;
+      } else {
+        status = GitFetchReferenceStatus.updated;
+        if (!dryRun) {
+          await writeReference(
+            GitReference.direct(
+              mapping.destinationReferenceName,
+              mapping.objectId,
+            ),
+          );
+        }
+      }
+
+      fetchedReferences.add(
+        GitFetchedReference(
+          sourceReferenceName: mapping.sourceReferenceName,
+          destinationReferenceName: mapping.destinationReferenceName,
+          status: status,
+          objectId: mapping.objectId,
+          previousObjectId: previousObjectId,
+          forced: status == GitFetchReferenceStatus.updated && forcedUpdate,
+          objectsFetched: objectsFetched,
+        ),
+      );
+    }
+
+    return GitFetchResult(
+      remoteName: normalizedRemoteName,
+      remoteUrl: configuredRemote.url,
+      references: fetchedReferences,
+      dryRun: dryRun,
+    );
   }
 
   Future<GitObjectId?> resolveReferenceObjectId(String referenceName) {
@@ -1933,6 +2018,290 @@ final class GitRepository {
     );
   }
 
+  Future<GitRepository> _openFilesystemRemoteRepository(
+      String remoteUrl) async {
+    final trimmedUrl = remoteUrl.trim();
+    if (trimmedUrl.isEmpty) {
+      throw StateError('Remote URL must not be empty.');
+    }
+
+    late final String remotePath;
+    if (trimmedUrl.startsWith('file://')) {
+      remotePath = Uri.parse(trimmedUrl).toFilePath(
+        windows: Platform.isWindows,
+      );
+    } else if (trimmedUrl.contains('://')) {
+      throw UnsupportedError(
+        'Only filesystem remotes are supported by fetch(...).',
+      );
+    } else {
+      remotePath =
+          p.isAbsolute(trimmedUrl) ? trimmedUrl : p.join(path, trimmedUrl);
+    }
+
+    final repository = await GitRepository.discover(remotePath);
+    if (repository == null) {
+      throw StateError('Could not discover remote repository at $remoteUrl.');
+    }
+    return repository;
+  }
+
+  Future<List<_GitFetchMapping>> _expandFetchRefSpecs(
+    List<GitRefSpec> fetchRefSpecs,
+    GitRepository remoteRepository,
+  ) async {
+    final mappingsByDestination = <String, _GitFetchMapping>{};
+    final remoteReferenceNames =
+        await remoteRepository._listReferenceNamesUnder('refs');
+
+    for (final fetchRefSpec in fetchRefSpecs) {
+      final sourcePattern = fetchRefSpec.source;
+      if (sourcePattern == null) {
+        continue;
+      }
+
+      if (sourcePattern.contains('*')) {
+        final destinationPattern = fetchRefSpec.destination;
+        if (destinationPattern == null || !destinationPattern.contains('*')) {
+          throw UnsupportedError(
+            'Wildcard fetch refspecs require a wildcard destination.',
+          );
+        }
+
+        for (final sourceReferenceName in remoteReferenceNames) {
+          final wildcardValue = _matchRefSpecPattern(
+            sourcePattern,
+            sourceReferenceName,
+          );
+          if (wildcardValue == null) {
+            continue;
+          }
+
+          final objectId = await remoteRepository.resolveReferenceObjectId(
+            sourceReferenceName,
+          );
+          if (objectId == null) {
+            continue;
+          }
+
+          final destinationReferenceName = _expandRefSpecPattern(
+            destinationPattern,
+            wildcardValue,
+          );
+          mappingsByDestination[destinationReferenceName] = _GitFetchMapping(
+            sourceReferenceName: sourceReferenceName,
+            destinationReferenceName: destinationReferenceName,
+            objectId: objectId,
+            force: fetchRefSpec.force,
+          );
+        }
+      } else {
+        final objectId = await remoteRepository.resolveReferenceObjectId(
+          sourcePattern,
+        );
+        if (objectId == null) {
+          continue;
+        }
+
+        final destinationReferenceName =
+            fetchRefSpec.destination ?? sourcePattern;
+        mappingsByDestination[destinationReferenceName] = _GitFetchMapping(
+          sourceReferenceName: sourcePattern,
+          destinationReferenceName: destinationReferenceName,
+          objectId: objectId,
+          force: fetchRefSpec.force,
+        );
+      }
+    }
+
+    final mappings = mappingsByDestination.values.toList()
+      ..sort((left, right) {
+        final destinationComparison = left.destinationReferenceName.compareTo(
+          right.destinationReferenceName,
+        );
+        if (destinationComparison != 0) {
+          return destinationComparison;
+        }
+        return left.sourceReferenceName.compareTo(right.sourceReferenceName);
+      });
+    return mappings;
+  }
+
+  Future<List<String>> _listReferenceNamesUnder(
+      String baseReferenceName) async {
+    final referenceDirectory =
+        Directory(resolveReferencePath(baseReferenceName));
+    if (!await referenceDirectory.exists()) {
+      return const <String>[];
+    }
+
+    final referenceNames = <String>[];
+    await for (final entity
+        in referenceDirectory.list(recursive: true, followLinks: false)) {
+      if (entity is! File) {
+        continue;
+      }
+      referenceNames.add(
+        p.posix.joinAll(
+          p.split(
+            p.relative(
+              entity.path,
+              from: commonDirectoryPath,
+            ),
+          ),
+        ),
+      );
+    }
+    referenceNames.sort();
+    return referenceNames;
+  }
+
+  static String? _matchRefSpecPattern(String pattern, String referenceName) {
+    final wildcardIndex = pattern.indexOf('*');
+    if (wildcardIndex == -1) {
+      return pattern == referenceName ? '' : null;
+    }
+    if (pattern.indexOf('*', wildcardIndex + 1) != -1) {
+      throw UnsupportedError(
+        'Refspecs with multiple wildcards are not yet supported.',
+      );
+    }
+
+    final prefix = pattern.substring(0, wildcardIndex);
+    final suffix = pattern.substring(wildcardIndex + 1);
+    if (!referenceName.startsWith(prefix) || !referenceName.endsWith(suffix)) {
+      return null;
+    }
+
+    final wildcardStart = prefix.length;
+    final wildcardEnd = referenceName.length - suffix.length;
+    if (wildcardEnd < wildcardStart) {
+      return null;
+    }
+    return referenceName.substring(wildcardStart, wildcardEnd);
+  }
+
+  static String _expandRefSpecPattern(String pattern, String wildcardValue) {
+    final wildcardIndex = pattern.indexOf('*');
+    if (wildcardIndex == -1) {
+      return pattern;
+    }
+    if (pattern.indexOf('*', wildcardIndex + 1) != -1) {
+      throw UnsupportedError(
+        'Refspecs with multiple wildcards are not yet supported.',
+      );
+    }
+
+    return '${pattern.substring(0, wildcardIndex)}$wildcardValue'
+        '${pattern.substring(wildcardIndex + 1)}';
+  }
+
+  Future<int> _copyReachableObjectsFromRepository(
+    GitRepository remoteRepository,
+    GitObjectId rootObjectId, {
+    bool dryRun = false,
+    required GitCommitCodec commitCodec,
+    GitTreeCodec? treeCodec,
+  }) async {
+    final queue = <GitObjectId>[rootObjectId];
+    final visited = <GitObjectId>{};
+    var copiedObjects = 0;
+
+    while (queue.isNotEmpty) {
+      final objectId = queue.removeLast();
+      if (!visited.add(objectId)) {
+        continue;
+      }
+
+      final localObject = await readLooseObject(objectId);
+      final remoteObject = await remoteRepository.readLooseObject(objectId);
+      if (remoteObject == null) {
+        throw StateError('Remote is missing loose object $objectId.');
+      }
+      if (localObject == null) {
+        copiedObjects++;
+        if (!dryRun) {
+          await writeLooseObject(
+            remoteObject,
+            algorithm: objectId.algorithm,
+          );
+        }
+      }
+
+      switch (remoteObject.type) {
+        case GitObjectType.blob:
+          break;
+        case GitObjectType.commit:
+          final commit = commitCodec.decode(remoteObject.bytes);
+          queue.add(commit.tree);
+          queue.addAll(commit.parents);
+        case GitObjectType.tree:
+          final effectiveTreeCodec = treeCodec?.algorithm == objectId.algorithm
+              ? treeCodec!
+              : GitTreeCodec(algorithm: objectId.algorithm);
+          final entries = effectiveTreeCodec.decode(remoteObject.bytes);
+          queue.addAll(entries.map((entry) => entry.objectId));
+        case GitObjectType.tag:
+          queue.add(_readTagTargetObjectId(remoteObject.bytes));
+      }
+    }
+
+    return copiedObjects;
+  }
+
+  Future<bool> _canFastForwardFetchedReference(
+    GitObjectId currentObjectId,
+    GitObjectId nextObjectId, {
+    required GitRepository remoteRepository,
+    required GitCommitCodec commitCodec,
+    required Map<GitObjectId, GitCommit> cache,
+  }) async {
+    final currentObject = await _readLooseObjectFromRepositories(
+      currentObjectId,
+      remoteRepository,
+    );
+    final nextObject = await _readLooseObjectFromRepositories(
+      nextObjectId,
+      remoteRepository,
+    );
+    if (currentObject == null ||
+        nextObject == null ||
+        currentObject.type != GitObjectType.commit ||
+        nextObject.type != GitObjectType.commit) {
+      return false;
+    }
+
+    return _isCommitAncestorAcrossRepositories(
+      currentObjectId,
+      nextObjectId,
+      remoteRepository: remoteRepository,
+      codec: commitCodec,
+      cache: cache,
+    );
+  }
+
+  Future<GitObject?> _readLooseObjectFromRepositories(
+    GitObjectId objectId,
+    GitRepository remoteRepository,
+  ) async {
+    return await readLooseObject(objectId) ??
+        await remoteRepository.readLooseObject(objectId);
+  }
+
+  static GitObjectId _readTagTargetObjectId(List<int> bytes) {
+    final text = utf8.decode(bytes);
+    for (final line in const LineSplitter().convert(text)) {
+      if (line.isEmpty) {
+        break;
+      }
+      if (line.startsWith('object ')) {
+        return GitObjectId.fromHex(line.substring('object '.length).trim());
+      }
+    }
+    throw const FormatException(
+        'Tag object is missing the target object line.');
+  }
+
   Future<GitObjectId?> _resolveReferenceObjectId(
     String referenceName,
     Set<String> visitedReferences,
@@ -3201,6 +3570,61 @@ final class GitRepository {
     return false;
   }
 
+  Future<bool> _isCommitAncestorAcrossRepositories(
+    GitObjectId ancestorCommitId,
+    GitObjectId descendantCommitId, {
+    required GitRepository remoteRepository,
+    required GitCommitCodec codec,
+    required Map<GitObjectId, GitCommit> cache,
+  }) async {
+    final stack = <GitObjectId>[descendantCommitId];
+    final visited = <GitObjectId>{};
+
+    while (stack.isNotEmpty) {
+      final currentCommitId = stack.removeLast();
+      if (!visited.add(currentCommitId)) {
+        continue;
+      }
+      if (currentCommitId == ancestorCommitId) {
+        return true;
+      }
+
+      final commit = await _readCommitCachedAcrossRepositories(
+        currentCommitId,
+        remoteRepository: remoteRepository,
+        codec: codec,
+        cache: cache,
+      );
+      stack.addAll(commit.parents);
+    }
+
+    return false;
+  }
+
+  Future<GitCommit> _readCommitCachedAcrossRepositories(
+    GitObjectId commitId, {
+    required GitRepository remoteRepository,
+    required GitCommitCodec codec,
+    required Map<GitObjectId, GitCommit> cache,
+  }) async {
+    final cachedCommit = cache[commitId];
+    if (cachedCommit != null) {
+      return cachedCommit;
+    }
+
+    final object = await _readLooseObjectFromRepositories(
+      commitId,
+      remoteRepository,
+    );
+    if (object == null || object.type != GitObjectType.commit) {
+      throw StateError('Missing commit object for $commitId.');
+    }
+
+    final commit = codec.decode(object.bytes);
+    cache[commitId] = commit;
+    return commit;
+  }
+
   Future<GitObjectId?> _resolveRevisionBase(String baseSpec) async {
     if (GitObjectId.isValidHex(baseSpec)) {
       return GitObjectId.fromHex(baseSpec);
@@ -4213,4 +4637,18 @@ final class _GitConfigSection {
       bodyLines: bodyLines ?? this.bodyLines,
     );
   }
+}
+
+final class _GitFetchMapping {
+  const _GitFetchMapping({
+    required this.sourceReferenceName,
+    required this.destinationReferenceName,
+    required this.objectId,
+    required this.force,
+  });
+
+  final String sourceReferenceName;
+  final String destinationReferenceName;
+  final GitObjectId objectId;
+  final bool force;
 }

@@ -26,7 +26,8 @@ parsing/encoding through `GitDiffCodec` plus focused `branch(...)`,
 `branches(...)`, and `checkout(...)` support plus `reset(...)` /
 `restore(...)` history editing helpers plus linked `worktree(...)` planning
 with dry-run operation results plus remote configuration and remote-tracking ref
-helpers rather than shelling out to the Git CLI.
+helpers, plus filesystem-remote `fetch(...)` plumbing, rather than shelling out
+to the Git CLI.
 
 ## Initial API
 

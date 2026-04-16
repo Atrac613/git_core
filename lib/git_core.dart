@@ -7,6 +7,7 @@ export 'src/git_delta.dart';
 export 'src/git_delta_codec.dart';
 export 'src/git_diff.dart';
 export 'src/git_diff_codec.dart';
+export 'src/git_fetch.dart';
 export 'src/git_hash_algorithm.dart';
 export 'src/git_ignore.dart';
 export 'src/git_index.dart';
