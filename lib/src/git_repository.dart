@@ -38,6 +38,7 @@ import 'git_remote.dart';
 import 'git_remote_reference.dart';
 import 'git_restore.dart';
 import 'git_status.dart';
+import 'git_stash.dart';
 import 'git_tree.dart';
 import 'git_tree_codec.dart';
 import 'git_worktree.dart';
@@ -1904,6 +1905,315 @@ final class GitRepository {
       source: effectiveSource,
       staged: staged,
       workTree: workTree,
+    );
+  }
+
+  Future<GitStashResult> stash({
+    String? message,
+    bool includeUntracked = false,
+    bool keepIndex = false,
+    GitCommitSignature? author,
+    GitCommitSignature? committer,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitTreeCodec? treeCodec,
+  }) async {
+    if (bare) {
+      throw StateError('Bare repositories do not have a working tree.');
+    }
+
+    final baseObjectId = await resolveReferenceObjectId('HEAD');
+    if (baseObjectId == null) {
+      throw StateError('stash(...) requires HEAD to resolve to a commit.');
+    }
+
+    final effectiveAuthor = author ?? _resolveReflogActor(null);
+    final effectiveCommitter = committer ?? effectiveAuthor;
+    final currentIndex = await readIndex() ??
+        GitIndex(
+          checksumAlgorithm: baseObjectId.algorithm,
+        );
+    final workTreeEntries = await _readWorkTreeEntries(
+      effectiveIndex: currentIndex,
+    );
+    final currentStatus = await status(
+      index: currentIndex,
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+
+    final trackedPaths = <String>{
+      for (final entry in currentStatus.entries)
+        if (entry.workTreeStatus != GitFileStatus.untracked) entry.path,
+    }.toList()
+      ..sort();
+    final untrackedPaths = <String>[
+      for (final entry in currentStatus.entries)
+        if (entry.workTreeStatus == GitFileStatus.untracked) entry.path,
+    ]..sort();
+    if (trackedPaths.isEmpty && (!includeUntracked || untrackedPaths.isEmpty)) {
+      return const GitStashResult(
+        referenceName: 'refs/stash',
+      );
+    }
+
+    final baseCommit = await _readCommit(
+      baseObjectId,
+      codec: commitCodec,
+    );
+    final branchName = await _currentBranchDisplayName();
+    final stashMessage = _buildStashMessage(
+      branchName: branchName,
+      message: message,
+      defaultSummary: _summarizeReflogMessage(baseCommit.message),
+    );
+    final indexMessage =
+        'index on $branchName: ${_summarizeReflogMessage(stashMessage)}';
+    final indexEntries = _treeEntriesFromIndex(currentIndex);
+    final trackedWorkTreeEntries = await _treeEntriesFromTrackedWorkTree(
+      currentIndex,
+      workTreeEntries,
+    );
+    final indexCommitId = await _writeSnapshotCommit(
+      indexEntries,
+      author: effectiveAuthor,
+      committer: effectiveCommitter,
+      message: indexMessage,
+      parents: [baseObjectId],
+      algorithm: baseObjectId.algorithm,
+      treeCodec: treeCodec,
+      commitCodec: commitCodec,
+    );
+
+    GitObjectId? untrackedCommitId;
+    if (includeUntracked && untrackedPaths.isNotEmpty) {
+      final untrackedEntries = await _selectWorkTreeSnapshotEntries(
+        workTreeEntries,
+        untrackedPaths,
+      );
+      if (untrackedEntries.isNotEmpty) {
+        untrackedCommitId = await _writeSnapshotCommit(
+          untrackedEntries,
+          author: effectiveAuthor,
+          committer: effectiveCommitter,
+          message: 'untracked files on $branchName: '
+              '${_summarizeReflogMessage(stashMessage)}',
+          parents: [baseObjectId],
+          algorithm: baseObjectId.algorithm,
+          treeCodec: treeCodec,
+          commitCodec: commitCodec,
+        );
+      }
+    }
+
+    final stashCommitId = await _writeSnapshotCommit(
+      trackedWorkTreeEntries,
+      author: effectiveAuthor,
+      committer: effectiveCommitter,
+      message: stashMessage,
+      parents: [
+        baseObjectId,
+        indexCommitId,
+        if (untrackedCommitId != null) untrackedCommitId,
+      ],
+      algorithm: baseObjectId.algorithm,
+      treeCodec: treeCodec,
+      commitCodec: commitCodec,
+    );
+    await _writeReferenceWithReflog(
+      GitReference.direct('refs/stash', stashCommitId),
+      actor: effectiveCommitter,
+      message: 'stash: ${_summarizeReflogMessage(stashMessage)}',
+    );
+
+    if (trackedPaths.isNotEmpty) {
+      if (keepIndex) {
+        await restore(
+          trackedPaths,
+          workTree: true,
+          commitCodec: commitCodec,
+          treeCodec: treeCodec,
+        );
+      } else {
+        await restore(
+          trackedPaths,
+          source: 'HEAD',
+          staged: true,
+          workTree: true,
+          commitCodec: commitCodec,
+          treeCodec: treeCodec,
+        );
+      }
+    }
+
+    if (includeUntracked && untrackedPaths.isNotEmpty) {
+      final sortedUntrackedPaths = untrackedPaths.toList()
+        ..sort((left, right) {
+          return _comparePathDepthThenLexicographically(right, left);
+        });
+      for (final path in sortedUntrackedPaths) {
+        await _deleteWorkTreePath(path);
+      }
+    }
+
+    return GitStashResult(
+      referenceName: 'refs/stash',
+      stashObjectId: stashCommitId,
+      baseObjectId: baseObjectId,
+      indexObjectId: indexCommitId,
+      untrackedObjectId: untrackedCommitId,
+      message: stashMessage,
+      trackedPaths: trackedPaths,
+      untrackedPaths: includeUntracked ? untrackedPaths : const <String>[],
+      includeUntracked: includeUntracked,
+      keepIndex: keepIndex,
+      created: true,
+    );
+  }
+
+  Future<GitStashApplyResult> stashApply({
+    String revision = 'stash',
+    bool reinstateIndex = false,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitTreeCodec? treeCodec,
+  }) async {
+    if (bare) {
+      throw StateError('Bare repositories do not have a working tree.');
+    }
+
+    final normalizedRevision =
+        revision.trim() == 'stash' ? 'refs/stash' : revision;
+    final stashObjectId = await revParse(
+      normalizedRevision,
+      commitCodec: commitCodec,
+    );
+    if (stashObjectId == null) {
+      throw StateError('Could not resolve stash revision: $revision.');
+    }
+
+    final stashCommit = await _readCommit(
+      stashObjectId,
+      codec: commitCodec,
+    );
+    if (stashCommit.parents.length < 2) {
+      throw StateError(
+        'stashApply(...) requires a stash commit created by stash(...).',
+      );
+    }
+
+    final baseObjectId = stashCommit.parents.first;
+    final indexObjectId = stashCommit.parents[1];
+    final untrackedObjectId =
+        stashCommit.parents.length > 2 ? stashCommit.parents[2] : null;
+    final baseEntries = await _readCommitTreeEntries(
+      baseObjectId,
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+    final stashEntries = await _readCommitTreeEntries(
+      stashObjectId,
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+    final untrackedEntries = untrackedObjectId == null
+        ? const <String, _GitTreeSnapshotEntry>{}
+        : await _readCommitTreeEntries(
+            untrackedObjectId,
+            commitCodec: commitCodec,
+            treeCodec: treeCodec,
+          );
+    final conflictingPaths = <String>[];
+    for (final path in untrackedEntries.keys.toList()..sort()) {
+      final entityType = await FileSystemEntity.type(
+        resolveWorkTreePath(path),
+        followLinks: false,
+      );
+      if (entityType != FileSystemEntityType.notFound) {
+        conflictingPaths.add(path);
+      }
+    }
+    if (conflictingPaths.isNotEmpty) {
+      return GitStashApplyResult(
+        status: GitStashApplyStatus.conflict,
+        referenceName: 'refs/stash',
+        stashObjectId: stashObjectId,
+        baseObjectId: baseObjectId,
+        indexObjectId: indexObjectId,
+        untrackedObjectId: untrackedObjectId,
+        conflictingPaths: conflictingPaths,
+      );
+    }
+
+    final applyResult = await apply(
+      await _buildDiffEntriesFromTreeSnapshots(
+        baseEntries,
+        stashEntries,
+      ),
+      threeWay: true,
+    );
+    if (!applyResult.success) {
+      return GitStashApplyResult(
+        status: applyResult.hasUnsupported
+            ? GitStashApplyStatus.unsupported
+            : GitStashApplyStatus.conflict,
+        referenceName: 'refs/stash',
+        stashObjectId: stashObjectId,
+        baseObjectId: baseObjectId,
+        indexObjectId: indexObjectId,
+        untrackedObjectId: untrackedObjectId,
+        applyResult: applyResult,
+      );
+    }
+
+    final restoredUntrackedPaths = <String>[];
+    for (final path in untrackedEntries.keys.toList()..sort()) {
+      await _writeTreeSnapshotEntryToWorkTree(
+        path,
+        untrackedEntries[path]!,
+      );
+      restoredUntrackedPaths.add(path);
+    }
+
+    var indexRestored = false;
+    if (reinstateIndex) {
+      final currentIndex = await readIndex() ??
+          GitIndex(
+            checksumAlgorithm: baseObjectId.algorithm,
+          );
+      final indexEntries = await _readCommitTreeEntries(
+        indexObjectId,
+        commitCodec: commitCodec,
+        treeCodec: treeCodec,
+      );
+      final candidatePaths = <String>{
+        ...baseEntries.keys,
+        ...stashEntries.keys,
+        ...indexEntries.keys,
+      };
+      final updatedIndex = await _buildIndexWithPathUpdates(
+        currentIndex,
+        candidatePaths: candidatePaths,
+        replacementEntries: indexEntries,
+        algorithm: currentIndex.checksumAlgorithm,
+      );
+      await writeIndex(
+        updatedIndex,
+        codec: GitIndexCodec(
+          checksumAlgorithm: updatedIndex.checksumAlgorithm,
+        ),
+      );
+      indexRestored = true;
+    }
+
+    return GitStashApplyResult(
+      status: GitStashApplyStatus.applied,
+      referenceName: 'refs/stash',
+      stashObjectId: stashObjectId,
+      baseObjectId: baseObjectId,
+      indexObjectId: indexObjectId,
+      untrackedObjectId: untrackedObjectId,
+      applyResult: applyResult,
+      restoredUntrackedPaths: restoredUntrackedPaths,
+      indexRestored: indexRestored,
     );
   }
 
@@ -5176,6 +5486,167 @@ final class GitRepository {
     };
   }
 
+  Future<Map<String, _GitTreeSnapshotEntry>> _treeEntriesFromTrackedWorkTree(
+    GitIndex index,
+    Map<String, _GitWorkTreeSnapshotEntry> workTreeEntries,
+  ) async {
+    final selected = <String, _GitTreeSnapshotEntry>{};
+    for (final entry in index.entries) {
+      if (entry.stage != 0) {
+        continue;
+      }
+      final workTree = workTreeEntries[entry.path];
+      if (workTree == null) {
+        continue;
+      }
+      final objectId = await writeLooseObject(
+        GitObject.blob(workTree.bytes),
+        algorithm: workTree.objectId.algorithm,
+      );
+      selected[entry.path] = _GitTreeSnapshotEntry(
+        objectId: objectId,
+        mode: workTree.mode,
+      );
+    }
+    return selected;
+  }
+
+  Future<Map<String, _GitTreeSnapshotEntry>> _selectWorkTreeSnapshotEntries(
+    Map<String, _GitWorkTreeSnapshotEntry> workTreeEntries,
+    Iterable<String> requestedPaths,
+  ) async {
+    final selected = <String, _GitTreeSnapshotEntry>{};
+    for (final path in requestedPaths.toSet().toList()..sort()) {
+      final entry = workTreeEntries[path];
+      if (entry == null) {
+        continue;
+      }
+      final objectId = await writeLooseObject(
+        GitObject.blob(entry.bytes),
+        algorithm: entry.objectId.algorithm,
+      );
+      selected[path] = _GitTreeSnapshotEntry(
+        objectId: objectId,
+        mode: entry.mode,
+      );
+    }
+    return selected;
+  }
+
+  Future<GitObjectId> _writeSnapshotCommit(
+    Map<String, _GitTreeSnapshotEntry> entries, {
+    required GitCommitSignature author,
+    required GitCommitSignature committer,
+    required String message,
+    required List<GitObjectId> parents,
+    required GitHashAlgorithm algorithm,
+    GitTreeCodec? treeCodec,
+    required GitCommitCodec commitCodec,
+  }) async {
+    final index = await _buildIndexForTreeEntries(
+      entries,
+      algorithm: algorithm,
+      currentIndex: GitIndex(checksumAlgorithm: algorithm),
+    );
+    final treeId = await writeTreeFromIndex(
+      index,
+      codec: treeCodec,
+    );
+    return writeCommitFromTree(
+      treeId,
+      author: author,
+      committer: committer,
+      message: message,
+      parents: parents,
+      codec: commitCodec,
+    );
+  }
+
+  Future<List<GitDiffEntry>> _buildDiffEntriesFromTreeSnapshots(
+    Map<String, _GitTreeSnapshotEntry> oldEntries,
+    Map<String, _GitTreeSnapshotEntry> newEntries,
+  ) async {
+    final paths = <String>{
+      ...oldEntries.keys,
+      ...newEntries.keys,
+    }.toList()
+      ..sort();
+    final diffEntries = <GitDiffEntry>[];
+    for (final path in paths) {
+      final oldEntry = oldEntries[path];
+      final newEntry = newEntries[path];
+      final changeType = _treeSnapshotDiffChangeType(
+        oldEntry,
+        newEntry,
+      );
+      if (changeType == null) {
+        continue;
+      }
+      diffEntries.add(
+        _buildDiffEntry(
+          path: path,
+          changeType: changeType,
+          oldMode: oldEntry?.mode,
+          newMode: newEntry?.mode,
+          oldObjectId: oldEntry?.objectId,
+          newObjectId: newEntry?.objectId,
+          oldBytes: oldEntry == null
+              ? null
+              : await _readBlobObjectBytes(oldEntry.objectId),
+          newBytes: newEntry == null
+              ? null
+              : await _readBlobObjectBytes(newEntry.objectId),
+        ),
+      );
+    }
+    return diffEntries;
+  }
+
+  Future<String> _currentBranchDisplayName() async {
+    final headReference = await readReference('HEAD');
+    final targetReferenceName = headReference?.targetReferenceName;
+    if (targetReferenceName != null &&
+        targetReferenceName.startsWith('refs/heads/')) {
+      return _branchShortName(targetReferenceName);
+    }
+
+    final objectId = await resolveReferenceObjectId('HEAD');
+    return objectId == null
+        ? 'detached HEAD'
+        : 'detached HEAD at ${objectId.hex}';
+  }
+
+  static String _buildStashMessage({
+    required String branchName,
+    required String? message,
+    required String defaultSummary,
+  }) {
+    final summary = message == null || message.trim().isEmpty
+        ? defaultSummary
+        : message.trim();
+    return 'WIP on $branchName: $summary';
+  }
+
+  static GitDiffChangeType? _treeSnapshotDiffChangeType(
+    _GitTreeSnapshotEntry? oldEntry,
+    _GitTreeSnapshotEntry? newEntry,
+  ) {
+    if (oldEntry == null && newEntry == null) {
+      return null;
+    }
+    if (oldEntry == null) {
+      return GitDiffChangeType.added;
+    }
+    if (newEntry == null) {
+      return GitDiffChangeType.deleted;
+    }
+    if (oldEntry.objectId == newEntry.objectId &&
+        oldEntry.mode == newEntry.mode) {
+      return null;
+    }
+    return GitDiffChangeType.modified;
+  }
+
   Future<GitIndex> _readOrBuildIndexForTreeEntries(
     Map<String, _GitTreeSnapshotEntry> treeEntries, {
     required GitHashAlgorithm algorithm,
@@ -5746,28 +6217,29 @@ final class GitRepository {
       followLinks: false,
     );
     final stat = await FileStat.stat(absolutePath);
-
-    return switch (entityType) {
-      FileSystemEntityType.file => _GitWorkTreeSnapshotEntry(
-          objectId: GitObject.blob(
-            await File(absolutePath).readAsBytes(),
-          ).id(algorithm: algorithm),
-          mode: switch (_fileModeFromStat(stat)) {
-            GitIndexEntry.regularFileMode => '100644',
-            GitIndexEntry.executableFileMode => '100755',
-            _ => throw StateError('Unsupported file mode for $relativePath.'),
-          },
-        ),
-      FileSystemEntityType.link => _GitWorkTreeSnapshotEntry(
-          objectId: GitObject.blob(
-            (await Link(absolutePath).target()).codeUnits,
-          ).id(algorithm: algorithm),
-          mode: '120000',
-        ),
-      _ => throw StateError(
-          'Working tree snapshot paths must resolve to files or symbolic links.',
-        ),
-    };
+    if (entityType == FileSystemEntityType.file) {
+      final bytes = await File(absolutePath).readAsBytes();
+      return _GitWorkTreeSnapshotEntry(
+        objectId: GitObject.blob(bytes).id(algorithm: algorithm),
+        mode: switch (_fileModeFromStat(stat)) {
+          GitIndexEntry.regularFileMode => '100644',
+          GitIndexEntry.executableFileMode => '100755',
+          _ => throw StateError('Unsupported file mode for $relativePath.'),
+        },
+        bytes: bytes,
+      );
+    }
+    if (entityType == FileSystemEntityType.link) {
+      final bytes = (await Link(absolutePath).target()).codeUnits;
+      return _GitWorkTreeSnapshotEntry(
+        objectId: GitObject.blob(bytes).id(algorithm: algorithm),
+        mode: '120000',
+        bytes: bytes,
+      );
+    }
+    throw StateError(
+      'Working tree snapshot paths must resolve to files or symbolic links.',
+    );
   }
 
   Future<List<int>> _readWorkTreeFileBytes(String relativePath) async {
@@ -6146,10 +6618,12 @@ final class _GitWorkTreeSnapshotEntry {
   const _GitWorkTreeSnapshotEntry({
     required this.objectId,
     required this.mode,
+    required this.bytes,
   });
 
   final GitObjectId objectId;
   final String mode;
+  final List<int> bytes;
 }
 
 final class _GitDiffOperation {

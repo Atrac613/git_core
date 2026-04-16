@@ -2738,6 +2738,107 @@ void main() {
       );
     });
 
+    test('stashes tracked and untracked changes and reapplies them', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      final notes = File(p.join(fixture.workTree.path, 'notes.txt'));
+      await readme.writeAsString('base\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await readme.writeAsString('staged\n');
+      await repository.add(['README.md']);
+      await readme.writeAsString('staged and unstaged\n');
+      await notes.writeAsString('untracked\n');
+
+      final stashResult = await repository.stash(
+        includeUntracked: true,
+        author: _signature(1700000100),
+      );
+      final stashReflog = await repository.reflog(referenceName: 'stash');
+      final statusAfterStash = await repository.status();
+
+      expect(stashResult.created, isTrue);
+      expect(stashResult.referenceName, 'refs/stash');
+      expect(stashResult.message, 'WIP on main: Initial commit');
+      expect(stashReflog.first.message, 'stash: WIP on main: Initial commit');
+      expect(await readme.readAsString(), 'base\n');
+      expect(await notes.exists(), isFalse);
+      expect(statusAfterStash.isClean, isTrue);
+
+      final applyResult = await repository.stashApply(reinstateIndex: true);
+      final statusAfterApply = await repository.status();
+
+      expect(applyResult.applied, isTrue);
+      expect(applyResult.indexRestored, isTrue);
+      expect(applyResult.restoredUntrackedPaths, ['notes.txt']);
+      expect(await readme.readAsString(), 'staged and unstaged\n');
+      expect(await notes.readAsString(), 'untracked\n');
+      expect(
+        statusAfterApply.entries,
+        orderedEquals([
+          isA<GitStatusEntry>()
+              .having((entry) => entry.path, 'path', 'README.md')
+              .having(
+                (entry) => entry.indexStatus,
+                'indexStatus',
+                GitFileStatus.modified,
+              )
+              .having(
+                (entry) => entry.workTreeStatus,
+                'workTreeStatus',
+                GitFileStatus.modified,
+              ),
+          isA<GitStatusEntry>()
+              .having((entry) => entry.path, 'path', 'notes.txt')
+              .having(
+                (entry) => entry.workTreeStatus,
+                'workTreeStatus',
+                GitFileStatus.untracked,
+              ),
+        ]),
+      );
+    });
+
+    test('supports keep-index stashes', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('base\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await readme.writeAsString('staged\n');
+      await repository.add(['README.md']);
+      await readme.writeAsString('staged and unstaged\n');
+
+      final stashResult = await repository.stash(
+        keepIndex: true,
+        author: _signature(1700000100),
+      );
+      final statusAfterStash = await repository.status();
+
+      expect(stashResult.created, isTrue);
+      expect(await readme.readAsString(), 'staged\n');
+      expect(statusAfterStash.hasStagedChanges, isTrue);
+      expect(statusAfterStash.hasUnstagedChanges, isFalse);
+      expect(
+        statusAfterStash.entries.single.indexStatus,
+        GitFileStatus.modified,
+      );
+    });
+
     test('writes and reads a symbolic reference', () async {
       final fixture = await _createWorkTreeRepository();
       addTearDown(() => fixture.workTree.delete(recursive: true));

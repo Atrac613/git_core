@@ -37,6 +37,7 @@ export 'src/git_remote.dart';
 export 'src/git_remote_reference.dart';
 export 'src/git_restore.dart';
 export 'src/git_status.dart';
+export 'src/git_stash.dart';
 export 'src/git_tree.dart';
 export 'src/git_tree_codec.dart';
 export 'src/git_worktree.dart';
