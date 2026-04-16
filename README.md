@@ -16,8 +16,8 @@ This package is in the early scaffold stage. The current API focuses on stable
 value objects, repository layout, repository discovery, and loose object
 read/write plus file-based ref storage, git index read/write, working tree
 staging helpers, staged tree writing, commit/tree parsing, packfile and pack
-index encoding/decoding, delta application, and thin-pack base resolution
-rather than porcelain commands.
+index encoding/decoding, commit writing, delta application, and thin-pack base
+resolution rather than porcelain commands.
 
 ## Initial API
 
@@ -74,7 +74,7 @@ print(head.name);
 - [x] Working tree plumbing
   Add focused APIs for hashing files from the working tree, updating index
   entries, and writing trees from staged content.
-- [ ] Commit plumbing
+- [x] Commit plumbing
   Implement `write-tree` / `commit-tree` style flows, HEAD parent resolution,
   and ref updates needed to create commits safely.
 - [ ] Basic porcelain

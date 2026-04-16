@@ -969,6 +969,89 @@ void main() {
       expect(nestedEntries.single.mode, '100644');
     });
 
+    test('writes a commit object from a tree', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello',
+      );
+
+      final index = await repository.stageWorkTreePath('README.md');
+      final treeId = await repository.writeTreeFromIndex(index);
+      final commitId = await repository.writeCommitFromTree(
+        treeId,
+        author: const GitCommitSignature(
+          name: 'Alice Example',
+          email: 'alice@example.com',
+          timestampSeconds: 1700000000,
+          timezoneOffset: '+0900',
+        ),
+        message: 'Initial commit\n',
+      );
+
+      final commitObject = await repository.readLooseObject(commitId);
+      final commit = const GitCommitCodec().decode(commitObject!.bytes);
+
+      expect(commit.tree, treeId);
+      expect(commit.parents, isEmpty);
+      expect(commit.author.name, 'Alice Example');
+      expect(commit.message, 'Initial commit\n');
+    });
+
+    test('commits staged index entries and updates the current branch',
+        () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      const signature = GitCommitSignature(
+        name: 'Alice Example',
+        email: 'alice@example.com',
+        timestampSeconds: 1700000000,
+        timezoneOffset: '+0900',
+      );
+
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello',
+      );
+      final firstIndex = await repository.stageWorkTreePath('README.md');
+      final firstCommitId = await repository.commitIndex(
+        firstIndex,
+        author: signature,
+        message: 'Initial commit\n',
+      );
+
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello world',
+      );
+      final secondIndex = await repository.stageWorkTreePath('README.md');
+      final secondCommitId = await repository.commitIndex(
+        secondIndex,
+        author: const GitCommitSignature(
+          name: 'Alice Example',
+          email: 'alice@example.com',
+          timestampSeconds: 1700000100,
+          timezoneOffset: '+0900',
+        ),
+        message: 'Update README\n',
+      );
+
+      final headCommitId = await repository.resolveReferenceObjectId('HEAD');
+      final branchReference = await repository.readReference('refs/heads/main');
+      final secondCommitObject =
+          await repository.readLooseObject(secondCommitId);
+      final secondCommit =
+          const GitCommitCodec().decode(secondCommitObject!.bytes);
+
+      expect(headCommitId, secondCommitId);
+      expect(branchReference, isNotNull);
+      expect(branchReference!.objectId, secondCommitId);
+      expect(secondCommit.parents, [firstCommitId]);
+      expect(secondCommit.message, 'Update README\n');
+    });
+
     test('writes and reads a symbolic reference', () async {
       final fixture = await _createWorkTreeRepository();
       addTearDown(() => fixture.workTree.delete(recursive: true));

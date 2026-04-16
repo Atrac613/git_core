@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import 'git_hash_algorithm.dart';
+import 'git_commit.dart';
+import 'git_commit_codec.dart';
 import 'git_index.dart';
 import 'git_index_codec.dart';
 import 'git_loose_object_codec.dart';
@@ -305,6 +307,89 @@ final class GitRepository {
     );
   }
 
+  Future<GitObjectId> writeCommit(
+    GitCommit commit, {
+    GitHashAlgorithm? algorithm,
+    GitCommitCodec codec = const GitCommitCodec(),
+  }) async {
+    final effectiveAlgorithm = algorithm ?? commit.tree.algorithm;
+    if (commit.tree.algorithm != effectiveAlgorithm ||
+        commit.parents
+            .any((parent) => parent.algorithm != effectiveAlgorithm)) {
+      throw ArgumentError.value(
+        commit,
+        'commit',
+        'Commit tree and parent object ids must use the selected hash algorithm.',
+      );
+    }
+
+    final commitObject = GitObject.commit(codec.encode(commit));
+    return writeLooseObject(
+      commitObject,
+      algorithm: effectiveAlgorithm,
+    );
+  }
+
+  Future<GitObjectId> writeCommitFromTree(
+    GitObjectId tree, {
+    required GitCommitSignature author,
+    GitCommitSignature? committer,
+    required String message,
+    List<GitObjectId> parents = const [],
+    List<GitCommitHeader> extraHeaders = const [],
+    GitCommitCodec codec = const GitCommitCodec(),
+  }) {
+    final commit = GitCommit(
+      tree: tree,
+      parents: parents,
+      author: author,
+      committer: committer ?? author,
+      message: message,
+      extraHeaders: extraHeaders,
+    );
+    return writeCommit(
+      commit,
+      algorithm: tree.algorithm,
+      codec: codec,
+    );
+  }
+
+  Future<GitObjectId> commitIndex(
+    GitIndex index, {
+    required GitCommitSignature author,
+    GitCommitSignature? committer,
+    required String message,
+    String referenceName = 'HEAD',
+    List<GitObjectId>? parents,
+    List<GitCommitHeader> extraHeaders = const [],
+    GitTreeCodec? treeCodec,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+  }) async {
+    final treeId = await writeTreeFromIndex(
+      index,
+      codec: treeCodec,
+    );
+    final resolvedParents = parents ??
+        [
+          if (await resolveReferenceObjectId(referenceName) case final parent?)
+            parent,
+        ];
+    final commitId = await writeCommitFromTree(
+      treeId,
+      author: author,
+      committer: committer,
+      message: message,
+      parents: resolvedParents,
+      extraHeaders: extraHeaders,
+      codec: commitCodec,
+    );
+
+    final writableReferenceName =
+        await _resolveWritableReferenceName(referenceName);
+    await writeReference(GitReference.direct(writableReferenceName, commitId));
+    return commitId;
+  }
+
   String resolveReferencePath(String referenceName) {
     final normalized = referenceName.trim();
     if (normalized.isEmpty) {
@@ -408,6 +493,18 @@ final class GitRepository {
       throw ArgumentError.value(value, 'path', 'Path must not be empty.');
     }
     return p.normalize(trimmed);
+  }
+
+  Future<String> _resolveWritableReferenceName(String referenceName) async {
+    final reference = await readReference(referenceName);
+    if (reference == null) {
+      return referenceName;
+    }
+
+    return switch (reference.target) {
+      GitSymbolicReferenceTarget(:final referenceName) => referenceName,
+      _ => reference.name,
+    };
   }
 
   Future<GitObjectId> _writeTreeForPath(
