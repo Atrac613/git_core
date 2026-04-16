@@ -2146,6 +2146,265 @@ void main() {
       expect(await notes.readAsString(), 'untracked local file\n');
     });
 
+    test('supports soft reset by moving HEAD only', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('one\n');
+      await repository.add(['README.md']);
+      final firstCommitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'First commit\n',
+      );
+
+      await readme.writeAsString('two\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000100),
+        message: 'Second commit\n',
+      );
+
+      final result = await repository.reset(
+        firstCommitId.hex,
+        mode: GitResetMode.soft,
+      );
+      final status = await repository.status();
+
+      expect(result.objectId, firstCommitId);
+      expect(result.referenceName, 'refs/heads/main');
+      expect(result.mode, GitResetMode.soft);
+      expect(await repository.resolveReferenceObjectId('HEAD'), firstCommitId);
+      expect(await readme.readAsString(), 'two\n');
+      expect(status.hasStagedChanges, isTrue);
+      expect(status.hasUnstagedChanges, isFalse);
+    });
+
+    test('supports mixed reset by updating HEAD and the index', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('one\n');
+      await repository.add(['README.md']);
+      final firstCommitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'First commit\n',
+      );
+
+      await readme.writeAsString('two\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000100),
+        message: 'Second commit\n',
+      );
+
+      final result = await repository.reset(
+        firstCommitId.hex,
+        mode: GitResetMode.mixed,
+      );
+      final status = await repository.status();
+
+      expect(result.objectId, firstCommitId);
+      expect(result.mode, GitResetMode.mixed);
+      expect(await repository.resolveReferenceObjectId('HEAD'), firstCommitId);
+      expect(await readme.readAsString(), 'two\n');
+      expect(status.hasStagedChanges, isFalse);
+      expect(status.hasUnstagedChanges, isTrue);
+      expect(
+        status.entries.single.path,
+        'README.md',
+      );
+      expect(
+        status.entries.single.workTreeStatus,
+        GitFileStatus.modified,
+      );
+    });
+
+    test('supports hard reset while keeping unrelated untracked files',
+        () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      final notes = File(p.join(fixture.workTree.path, 'notes.txt'));
+      await readme.writeAsString('one\n');
+      await repository.add(['README.md']);
+      final firstCommitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'First commit\n',
+      );
+
+      await readme.writeAsString('two\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000100),
+        message: 'Second commit\n',
+      );
+
+      await readme.writeAsString('dirty\n');
+      await notes.writeAsString('untracked\n');
+      final result = await repository.reset(
+        firstCommitId.hex,
+        mode: GitResetMode.hard,
+      );
+      final status = await repository.status();
+
+      expect(result.objectId, firstCommitId);
+      expect(result.mode, GitResetMode.hard);
+      expect(await repository.resolveReferenceObjectId('HEAD'), firstCommitId);
+      expect(await readme.readAsString(), 'one\n');
+      expect(await notes.readAsString(), 'untracked\n');
+      expect(
+        status.entries,
+        orderedEquals([
+          isA<GitStatusEntry>()
+              .having((entry) => entry.path, 'path', 'notes.txt')
+              .having(
+                (entry) => entry.workTreeStatus,
+                'workTreeStatus',
+                GitFileStatus.untracked,
+              ),
+        ]),
+      );
+    });
+
+    test('restores work tree changes from the index by default', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('hello\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await readme.writeAsString('dirty\n');
+
+      final result = await repository.restore(['README.md']);
+      final status = await repository.status();
+
+      expect(result.paths, ['README.md']);
+      expect(result.source, isNull);
+      expect(result.staged, isFalse);
+      expect(result.workTree, isTrue);
+      expect(await readme.readAsString(), 'hello\n');
+      expect(status.isClean, isTrue);
+    });
+
+    test('restores staged entries from HEAD without touching the work tree',
+        () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('hello\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await readme.writeAsString('staged\n');
+      await repository.add(['README.md']);
+
+      final result = await repository.restore(
+        ['README.md'],
+        staged: true,
+        workTree: false,
+      );
+      final status = await repository.status();
+
+      expect(result.paths, ['README.md']);
+      expect(result.source, 'HEAD');
+      expect(result.staged, isTrue);
+      expect(result.workTree, isFalse);
+      expect(await readme.readAsString(), 'staged\n');
+      expect(status.hasStagedChanges, isFalse);
+      expect(status.hasUnstagedChanges, isTrue);
+      expect(
+        status.entries.single.workTreeStatus,
+        GitFileStatus.modified,
+      );
+    });
+
+    test('restores the index and work tree from an explicit source', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('one\n');
+      await repository.add(['README.md']);
+      final firstCommitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'First commit\n',
+      );
+
+      await readme.writeAsString('two\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000100),
+        message: 'Second commit\n',
+      );
+
+      await readme.writeAsString('dirty\n');
+      await repository.add(['README.md']);
+      await readme.writeAsString('dirty again\n');
+
+      final result = await repository.restore(
+        ['README.md'],
+        source: firstCommitId.hex,
+        staged: true,
+      );
+      final status = await repository.status();
+
+      expect(result.paths, ['README.md']);
+      expect(result.source, firstCommitId.hex);
+      expect(result.staged, isTrue);
+      expect(result.workTree, isTrue);
+      expect(await readme.readAsString(), 'one\n');
+      expect(status.hasStagedChanges, isTrue);
+      expect(status.hasUnstagedChanges, isFalse);
+    });
+
+    test('restores work tree deletions to match a staged removal', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('hello\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await readme.delete();
+      await repository.add(['README.md']);
+      await readme.writeAsString('recreated\n');
+
+      final result = await repository.restore(['README.md']);
+      final status = await repository.status();
+
+      expect(result.paths, ['README.md']);
+      expect(await readme.exists(), isFalse);
+      expect(status.hasStagedChanges, isTrue);
+      expect(status.hasUnstagedChanges, isFalse);
+      expect(
+        status.entries.single.indexStatus,
+        GitFileStatus.deleted,
+      );
+    });
+
     test('writes and reads a symbolic reference', () async {
       final fixture = await _createWorkTreeRepository();
       addTearDown(() => fixture.workTree.delete(recursive: true));

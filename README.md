@@ -23,8 +23,9 @@ resolution, and minimal porcelain-style `add(...)`, `commit(...)`, and
 and `mergeBase(...)` plus deterministic and 3-way work tree patch application
 through `apply(...)`, structured conflict results for agents, and unified diff
 parsing/encoding through `GitDiffCodec` plus focused `branch(...)`,
-`branches(...)`, and `checkout(...)` support rather than shelling out to the
-Git CLI.
+`branches(...)`, and `checkout(...)` support plus `reset(...)` /
+`restore(...)` history editing helpers rather than shelling out to the Git
+CLI.
 
 ## Initial API
 
@@ -97,7 +98,7 @@ print(head.name);
 - [x] Branch and checkout flows
   Add `branch(...)` plus `switch(...)` / `checkout(...)` style behavior for ref
   changes and working tree updates.
-- [ ] History editing
+- [x] History editing
   Add `reset(...)` and `restore(...)` support on top of refs, index, and
   working tree plumbing, starting with the core `soft`, `mixed`, and `hard`
   behaviors.

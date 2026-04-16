@@ -24,6 +24,8 @@ export 'src/git_pack_index_codec.dart';
 export 'src/git_pack_resolver.dart';
 export 'src/git_reference.dart';
 export 'src/git_repository.dart';
+export 'src/git_reset.dart';
+export 'src/git_restore.dart';
 export 'src/git_status.dart';
 export 'src/git_tree.dart';
 export 'src/git_tree_codec.dart';

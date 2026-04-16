@@ -21,6 +21,8 @@ import 'git_object.dart';
 import 'git_object_id.dart';
 import 'git_object_type.dart';
 import 'git_reference.dart';
+import 'git_reset.dart';
+import 'git_restore.dart';
 import 'git_status.dart';
 import 'git_tree.dart';
 import 'git_tree_codec.dart';
@@ -933,6 +935,178 @@ final class GitRepository {
       objectId: targetObjectId,
       referenceName: targetReferenceName,
       detached: targetReferenceName == null,
+    );
+  }
+
+  Future<GitResetResult> reset(
+    String target, {
+    String referenceName = 'HEAD',
+    GitResetMode mode = GitResetMode.mixed,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitTreeCodec? treeCodec,
+  }) async {
+    final targetObjectId = await revParse(
+      target,
+      commitCodec: commitCodec,
+    );
+    if (targetObjectId == null) {
+      throw StateError('Could not resolve reset target: $target.');
+    }
+
+    if (mode == GitResetMode.hard && bare) {
+      throw StateError('Bare repositories do not have a working tree.');
+    }
+
+    final writableReferenceName =
+        await _resolveWritableReferenceName(referenceName);
+    if (mode != GitResetMode.soft) {
+      final currentIndex = await readIndex() ??
+          GitIndex(
+            checksumAlgorithm: targetObjectId.algorithm,
+          );
+      final targetTreeEntries = await _readCommitTreeEntries(
+        targetObjectId,
+        commitCodec: commitCodec,
+        treeCodec: treeCodec,
+      );
+      if (mode == GitResetMode.hard) {
+        await _writeCheckoutTreeEntries(
+          targetTreeEntries,
+          currentIndex: currentIndex,
+        );
+      }
+      await _writeIndexForTreeEntries(
+        targetTreeEntries,
+        algorithm: targetObjectId.algorithm,
+        currentIndex: currentIndex,
+      );
+    }
+
+    await writeReference(
+      GitReference.direct(writableReferenceName, targetObjectId),
+    );
+    return GitResetResult(
+      objectId: targetObjectId,
+      referenceName: writableReferenceName,
+      mode: mode,
+    );
+  }
+
+  Future<GitRestoreResult> restore(
+    Iterable<String> relativePaths, {
+    String? source,
+    bool staged = false,
+    bool workTree = true,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitTreeCodec? treeCodec,
+  }) async {
+    if (!staged && !workTree) {
+      throw ArgumentError.value(
+        workTree,
+        'workTree',
+        'Restore must target the index, the working tree, or both.',
+      );
+    }
+    if (workTree && bare) {
+      throw StateError('Bare repositories do not have a working tree.');
+    }
+
+    final normalizedPaths = relativePaths
+        .map(_normalizeRelativeWorkTreePath)
+        .toSet()
+        .toList()
+      ..sort();
+    if (normalizedPaths.isEmpty) {
+      throw ArgumentError.value(
+        relativePaths,
+        'relativePaths',
+        'Restore requires at least one path.',
+      );
+    }
+
+    final currentIndex = await readIndex() ?? const GitIndex();
+    final headEntries = await _readReferenceTreeEntries(
+      'HEAD',
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+    final effectiveSource = source ?? (staged ? 'HEAD' : null);
+    final sourceSnapshot = effectiveSource == null
+        ? null
+        : await _readRevisionTreeEntries(
+            effectiveSource,
+            commitCodec: commitCodec,
+            treeCodec: treeCodec,
+          );
+    final selectedSourceEntries = sourceSnapshot == null
+        ? const <String, _GitTreeSnapshotEntry>{}
+        : _selectTreeEntries(
+            sourceSnapshot.entries,
+            normalizedPaths,
+          );
+    final selectedCurrentIndexEntries = _selectTreeEntries(
+      _treeEntriesFromIndex(currentIndex),
+      normalizedPaths,
+    );
+    final selectedHeadEntries = _selectTreeEntries(
+      headEntries,
+      normalizedPaths,
+    );
+
+    var updatedIndex = currentIndex;
+    final restoredPaths = <String>{};
+
+    if (staged) {
+      final stagedCandidatePaths = <String>{
+        ...selectedSourceEntries.keys,
+        ...selectedCurrentIndexEntries.keys,
+        ...selectedHeadEntries.keys,
+      };
+      if (stagedCandidatePaths.isNotEmpty) {
+        updatedIndex = await _buildIndexWithPathUpdates(
+          currentIndex,
+          candidatePaths: stagedCandidatePaths,
+          replacementEntries: selectedSourceEntries,
+          algorithm:
+              sourceSnapshot?.algorithm ?? currentIndex.checksumAlgorithm,
+        );
+        await writeIndex(
+          updatedIndex,
+          codec: GitIndexCodec(
+            checksumAlgorithm: updatedIndex.checksumAlgorithm,
+          ),
+        );
+        restoredPaths.addAll(stagedCandidatePaths);
+      }
+    }
+
+    if (workTree) {
+      final workTreeSourceEntries = effectiveSource == null
+          ? _selectTreeEntries(
+              _treeEntriesFromIndex(updatedIndex),
+              normalizedPaths,
+            )
+          : selectedSourceEntries;
+      final workTreeCandidatePaths = <String>{
+        ...workTreeSourceEntries.keys,
+        ...selectedCurrentIndexEntries.keys,
+        ...selectedHeadEntries.keys,
+      };
+      if (workTreeCandidatePaths.isNotEmpty) {
+        await _restoreWorkTreePaths(
+          candidatePaths: workTreeCandidatePaths,
+          sourceEntries: workTreeSourceEntries,
+        );
+        restoredPaths.addAll(workTreeCandidatePaths);
+      }
+    }
+
+    final restoredPathList = restoredPaths.toList()..sort();
+    return GitRestoreResult(
+      paths: restoredPathList,
+      source: effectiveSource,
+      staged: staged,
+      workTree: workTree,
     );
   }
 
@@ -2408,6 +2582,59 @@ final class GitRepository {
     );
   }
 
+  Future<
+      ({
+        GitHashAlgorithm algorithm,
+        Map<String, _GitTreeSnapshotEntry> entries
+      })> _readRevisionTreeEntries(
+    String revision, {
+    required GitCommitCodec commitCodec,
+    GitTreeCodec? treeCodec,
+  }) async {
+    final objectId = await revParse(
+      revision,
+      commitCodec: commitCodec,
+    );
+    if (objectId == null) {
+      throw StateError('Could not resolve revision: $revision.');
+    }
+
+    return (
+      algorithm: objectId.algorithm,
+      entries: await _readCommitTreeEntries(
+        objectId,
+        commitCodec: commitCodec,
+        treeCodec: treeCodec,
+      ),
+    );
+  }
+
+  static Map<String, _GitTreeSnapshotEntry> _selectTreeEntries(
+    Map<String, _GitTreeSnapshotEntry> entries,
+    Iterable<String> requestedPaths,
+  ) {
+    final selected = <String, _GitTreeSnapshotEntry>{};
+    for (final entry in entries.entries) {
+      if (requestedPaths.any((path) => _pathEqualsOrWithin(entry.key, path))) {
+        selected[entry.key] = entry.value;
+      }
+    }
+    return selected;
+  }
+
+  static Map<String, _GitTreeSnapshotEntry> _treeEntriesFromIndex(
+    GitIndex index,
+  ) {
+    return <String, _GitTreeSnapshotEntry>{
+      for (final entry in index.entries)
+        if (entry.stage == 0)
+          entry.path: _GitTreeSnapshotEntry(
+            objectId: entry.objectId,
+            mode: entry.treeMode,
+          ),
+    };
+  }
+
   Future<void> _ensureCheckoutSafe({
     required Set<String> targetPaths,
     required GitIndex currentIndex,
@@ -2541,7 +2768,7 @@ final class GitRepository {
       await Directory(absolutePath).delete(recursive: true);
     }
 
-    await Directory(p.dirname(absolutePath)).create(recursive: true);
+    await _ensureWorkTreeParentDirectories(relativePath);
     final bytes = await _readBlobObjectBytes(entry.objectId);
     if (entry.mode == '120000') {
       await Link(absolutePath).create(String.fromCharCodes(bytes));
@@ -2550,7 +2777,51 @@ final class GitRepository {
     await File(absolutePath).writeAsBytes(bytes, flush: true);
   }
 
+  Future<void> _ensureWorkTreeParentDirectories(String relativePath) async {
+    final parts = p.posix.split(relativePath);
+    for (var index = 1; index < parts.length; index++) {
+      final parentPath = p.posix.joinAll(parts.take(index));
+      final absoluteParentPath = resolveWorkTreePath(parentPath);
+      final entityType = await FileSystemEntity.type(
+        absoluteParentPath,
+        followLinks: false,
+      );
+      switch (entityType) {
+        case FileSystemEntityType.file:
+          await File(absoluteParentPath).delete();
+        case FileSystemEntityType.link:
+          await Link(absoluteParentPath).delete();
+        case FileSystemEntityType.directory:
+        case FileSystemEntityType.notFound:
+          break;
+        default:
+          throw StateError(
+            'Unsupported working tree parent entry at $parentPath.',
+          );
+      }
+    }
+    await Directory(p.dirname(resolveWorkTreePath(relativePath))).create(
+      recursive: true,
+    );
+  }
+
   Future<void> _writeIndexForTreeEntries(
+    Map<String, _GitTreeSnapshotEntry> targetTreeEntries, {
+    required GitHashAlgorithm algorithm,
+    required GitIndex currentIndex,
+  }) async {
+    final updatedIndex = await _buildIndexForTreeEntries(
+      targetTreeEntries,
+      algorithm: algorithm,
+      currentIndex: currentIndex,
+    );
+    await writeIndex(
+      updatedIndex,
+      codec: GitIndexCodec(checksumAlgorithm: updatedIndex.checksumAlgorithm),
+    );
+  }
+
+  Future<GitIndex> _buildIndexForTreeEntries(
     Map<String, _GitTreeSnapshotEntry> targetTreeEntries, {
     required GitHashAlgorithm algorithm,
     required GitIndex currentIndex,
@@ -2559,8 +2830,7 @@ final class GitRepository {
       version: currentIndex.version,
       checksumAlgorithm: algorithm,
     );
-    for (final path in targetTreeEntries.keys.toList()
-      ..sort(_comparePathDepthThenLexicographically)) {
+    for (final path in targetTreeEntries.keys.toList()..sort()) {
       updatedIndex = updatedIndex.withEntry(
         await _createIndexEntryFromTreeSnapshot(
           path,
@@ -2568,28 +2838,46 @@ final class GitRepository {
         ),
       );
     }
-    await writeIndex(
-      updatedIndex,
-      codec: GitIndexCodec(checksumAlgorithm: updatedIndex.checksumAlgorithm),
+    return updatedIndex;
+  }
+
+  Future<GitIndex> _buildIndexWithPathUpdates(
+    GitIndex currentIndex, {
+    required Set<String> candidatePaths,
+    required Map<String, _GitTreeSnapshotEntry> replacementEntries,
+    required GitHashAlgorithm algorithm,
+  }) async {
+    var updatedIndex = GitIndex(
+      version: currentIndex.version,
+      checksumAlgorithm: algorithm,
+      entries: [
+        for (final entry in currentIndex.entries)
+          if (!candidatePaths.contains(entry.path)) entry,
+      ],
     );
+    for (final path in replacementEntries.keys.toList()..sort()) {
+      updatedIndex = updatedIndex.withEntry(
+        await _createIndexEntryFromTreeSnapshot(
+          path,
+          replacementEntries[path]!,
+        ),
+      );
+    }
+    return updatedIndex;
   }
 
   Future<GitIndexEntry> _createIndexEntryFromTreeSnapshot(
     String relativePath,
     _GitTreeSnapshotEntry entry,
   ) async {
-    final absolutePath = resolveWorkTreePath(relativePath);
-    final stat = await FileStat.stat(absolutePath);
-    final fileSize = entry.mode == '120000'
-        ? (await Link(absolutePath).target()).codeUnits.length
-        : stat.size;
+    final fileSize = (await _readBlobObjectBytes(entry.objectId)).length;
 
     return GitIndexEntry(
-      ctimeSeconds: stat.changed.millisecondsSinceEpoch ~/ 1000,
-      ctimeNanoseconds: (stat.changed.microsecondsSinceEpoch % 1000000) * 1000,
-      mtimeSeconds: stat.modified.millisecondsSinceEpoch ~/ 1000,
-      mtimeNanoseconds: (stat.modified.microsecondsSinceEpoch % 1000000) * 1000,
-      device: stat.mode,
+      ctimeSeconds: 0,
+      ctimeNanoseconds: 0,
+      mtimeSeconds: 0,
+      mtimeNanoseconds: 0,
+      device: 0,
       inode: 0,
       mode: switch (entry.mode) {
         '100644' => GitIndexEntry.regularFileMode,
@@ -2604,6 +2892,30 @@ final class GitRepository {
       objectId: entry.objectId,
       path: relativePath,
     );
+  }
+
+  Future<void> _restoreWorkTreePaths({
+    required Set<String> candidatePaths,
+    required Map<String, _GitTreeSnapshotEntry> sourceEntries,
+  }) async {
+    final pathsToDelete = candidatePaths
+        .where((path) => !sourceEntries.containsKey(path))
+        .toList()
+      ..sort((left, right) {
+        return _comparePathDepthThenLexicographically(right, left);
+      });
+    for (final path in pathsToDelete) {
+      await _deleteWorkTreePath(path);
+    }
+
+    final pathsToWrite = sourceEntries.keys.toList()
+      ..sort(_comparePathDepthThenLexicographically);
+    for (final path in pathsToWrite) {
+      await _writeTreeSnapshotEntryToWorkTree(
+        path,
+        sourceEntries[path]!,
+      );
+    }
   }
 
   Future<Map<String, _GitTreeSnapshotEntry>> _readReferenceTreeEntries(
