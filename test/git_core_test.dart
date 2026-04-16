@@ -873,6 +873,10 @@ void main() {
         repository.gitDirectoryPath,
         p.normalize(p.absolute(actualGitDirectory.path)),
       );
+      expect(
+        repository.commonDirectoryPath,
+        p.normalize(p.absolute(actualGitDirectory.path)),
+      );
     });
 
     test('returns null when no repository is found', () async {
@@ -2464,6 +2468,116 @@ void main() {
       final repository = fixture.repository;
 
       expect(await repository.deleteReference('refs/heads/missing'), isFalse);
+    });
+
+    test('creates a linked worktree with a new branch', () async {
+      final rootDirectory = await Directory.systemTemp.createTemp(
+        'git_core_worktree_add_',
+      );
+      addTearDown(() => rootDirectory.delete(recursive: true));
+
+      final mainWorkTree = await Directory(
+        p.join(rootDirectory.path, 'main'),
+      ).create();
+      await _createRepositoryLayout(p.join(mainWorkTree.path, '.git'));
+
+      final repository = GitRepository.workTree(mainWorkTree.path);
+      await File(p.join(mainWorkTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await repository.add(['README.md']);
+      final commitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      final result = await repository.worktree(
+        p.join(rootDirectory.path, 'topic'),
+        branchName: 'topic',
+      );
+      final linkedRepository =
+          (await GitRepository.discover(result.workTreePath))!;
+      final headReference = await linkedRepository.readReference('HEAD');
+      final linkedStatus = await linkedRepository.status();
+
+      expect(result.objectId, commitId);
+      expect(result.referenceName, 'refs/heads/topic');
+      expect(result.detached, isFalse);
+      expect(result.dryRun, isFalse);
+      expect(
+        await File(p.join(result.workTreePath, 'README.md')).readAsString(),
+        'hello\n',
+      );
+      expect(headReference, isNotNull);
+      expect(headReference!.targetReferenceName, 'refs/heads/topic');
+      expect(linkedRepository.gitDirectoryPath, result.gitDirectoryPath);
+      expect(
+        linkedRepository.commonDirectoryPath,
+        repository.commonDirectoryPath,
+      );
+      expect(
+        (await repository.readReference('refs/heads/topic'))!.objectId,
+        commitId,
+      );
+      expect(linkedStatus.isClean, isTrue);
+      expect(
+        await File(p.join(result.gitDirectoryPath, 'commondir')).readAsString(),
+        isNotEmpty,
+      );
+    });
+
+    test('supports dry-run worktree planning without writing files', () async {
+      final rootDirectory = await Directory.systemTemp.createTemp(
+        'git_core_worktree_dry_run_',
+      );
+      addTearDown(() => rootDirectory.delete(recursive: true));
+
+      final mainWorkTree = await Directory(
+        p.join(rootDirectory.path, 'main'),
+      ).create();
+      await _createRepositoryLayout(p.join(mainWorkTree.path, '.git'));
+
+      final repository = GitRepository.workTree(mainWorkTree.path);
+      await File(p.join(mainWorkTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await repository.add(['README.md']);
+      final commitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      final result = await repository.worktree(
+        p.join(rootDirectory.path, 'preview'),
+        branchName: 'preview',
+        dryRun: true,
+      );
+
+      expect(result.objectId, commitId);
+      expect(result.referenceName, 'refs/heads/preview');
+      expect(result.detached, isFalse);
+      expect(result.dryRun, isTrue);
+      expect(await Directory(result.workTreePath).exists(), isFalse);
+      expect(
+        await repository.readReference('refs/heads/preview'),
+        isNull,
+      );
+      expect(
+        result.operations.map((operation) => operation.kind),
+        containsAll([
+          GitWorktreeOperationKind.createDirectory,
+          GitWorktreeOperationKind.writeMetadataFile,
+          GitWorktreeOperationKind.writeReference,
+          GitWorktreeOperationKind.writeWorkTreeFile,
+          GitWorktreeOperationKind.writeIndex,
+        ]),
+      );
+      expect(
+        result.operations.any(
+          (operation) => operation.path == p.join(result.workTreePath, '.git'),
+        ),
+        isTrue,
+      );
     });
 
     test('detects symbolic reference cycles during resolution', () async {

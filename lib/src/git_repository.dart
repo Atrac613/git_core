@@ -26,11 +26,13 @@ import 'git_restore.dart';
 import 'git_status.dart';
 import 'git_tree.dart';
 import 'git_tree_codec.dart';
+import 'git_worktree.dart';
 
 final class GitRepository {
   GitRepository._({
     required this.path,
     required this.gitDirectoryPath,
+    required this.commonDirectoryPath,
     required this.bare,
   });
 
@@ -39,6 +41,7 @@ final class GitRepository {
     return GitRepository._(
       path: normalized,
       gitDirectoryPath: p.join(normalized, '.git'),
+      commonDirectoryPath: p.join(normalized, '.git'),
       bare: false,
     );
   }
@@ -48,21 +51,25 @@ final class GitRepository {
     return GitRepository._(
       path: normalized,
       gitDirectoryPath: normalized,
+      commonDirectoryPath: normalized,
       bare: true,
     );
   }
 
   final String path;
   final String gitDirectoryPath;
+  final String commonDirectoryPath;
   final bool bare;
 
   String get headFilePath => p.join(gitDirectoryPath, 'HEAD');
 
-  String get objectDirectoryPath => p.join(gitDirectoryPath, 'objects');
+  String get objectDirectoryPath => p.join(commonDirectoryPath, 'objects');
 
-  String get referenceDirectoryPath => p.join(gitDirectoryPath, 'refs');
+  String get referenceDirectoryPath => p.join(commonDirectoryPath, 'refs');
 
   String get indexFilePath => p.join(gitDirectoryPath, 'index');
+
+  String get worktreesDirectoryPath => p.join(commonDirectoryPath, 'worktrees');
 
   String resolveWorkTreePath(String relativePath) {
     if (bare) {
@@ -1110,6 +1117,189 @@ final class GitRepository {
     );
   }
 
+  Future<GitWorktreeResult> worktree(
+    String workTreePath, {
+    String startPoint = 'HEAD',
+    String? branchName,
+    bool dryRun = false,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitTreeCodec? treeCodec,
+  }) async {
+    final normalizedWorkTreePath = await _normalizeNewWorkTreePath(
+      workTreePath,
+    );
+    final targetObjectId = await revParse(
+      startPoint,
+      commitCodec: commitCodec,
+    );
+    if (targetObjectId == null) {
+      throw StateError('Could not resolve worktree start point: $startPoint.');
+    }
+
+    final targetTreeEntries = await _readCommitTreeEntries(
+      targetObjectId,
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+
+    String? referenceName;
+    if (branchName != null) {
+      referenceName = _normalizeBranchReferenceName(branchName);
+      if (await readReference(referenceName) != null) {
+        throw StateError(
+          'Branch already exists: ${_branchShortName(referenceName)}.',
+        );
+      }
+    }
+
+    final worktreeId = await _allocateWorktreeId(normalizedWorkTreePath);
+    final linkedGitDirectoryPath = p.join(worktreesDirectoryPath, worktreeId);
+    if (await FileSystemEntity.type(linkedGitDirectoryPath) !=
+        FileSystemEntityType.notFound) {
+      throw StateError('Linked worktree admin directory already exists.');
+    }
+
+    final linkedRepository = GitRepository._(
+      path: normalizedWorkTreePath,
+      gitDirectoryPath: linkedGitDirectoryPath,
+      commonDirectoryPath: commonDirectoryPath,
+      bare: false,
+    );
+    final targetIndex = await linkedRepository._buildIndexForTreeEntries(
+      targetTreeEntries,
+      algorithm: targetObjectId.algorithm,
+      currentIndex: GitIndex(
+        checksumAlgorithm: targetObjectId.algorithm,
+      ),
+    );
+
+    final workTreeRelativeGitPath = p.relative(
+      linkedGitDirectoryPath,
+      from: normalizedWorkTreePath,
+    );
+    final commonDirectoryRelativePath = p.relative(
+      commonDirectoryPath,
+      from: linkedGitDirectoryPath,
+    );
+    final gitFilePath = p.join(normalizedWorkTreePath, '.git');
+    final headFileContents = referenceName == null
+        ? '${targetObjectId.hex}\n'
+        : 'ref: $referenceName\n';
+    final metadataOperations = <GitWorktreeOperation>[
+      GitWorktreeOperation(
+        kind: GitWorktreeOperationKind.createDirectory,
+        path: normalizedWorkTreePath,
+      ),
+      GitWorktreeOperation(
+        kind: GitWorktreeOperationKind.createDirectory,
+        path: worktreesDirectoryPath,
+      ),
+      GitWorktreeOperation(
+        kind: GitWorktreeOperationKind.createDirectory,
+        path: linkedGitDirectoryPath,
+      ),
+      GitWorktreeOperation(
+        kind: GitWorktreeOperationKind.writeMetadataFile,
+        path: gitFilePath,
+      ),
+      GitWorktreeOperation(
+        kind: GitWorktreeOperationKind.writeMetadataFile,
+        path: linkedRepository.headFilePath,
+      ),
+      GitWorktreeOperation(
+        kind: GitWorktreeOperationKind.writeMetadataFile,
+        path: p.join(linkedGitDirectoryPath, 'commondir'),
+      ),
+      GitWorktreeOperation(
+        kind: GitWorktreeOperationKind.writeMetadataFile,
+        path: p.join(linkedGitDirectoryPath, 'gitdir'),
+      ),
+      if (referenceName != null)
+        GitWorktreeOperation(
+          kind: GitWorktreeOperationKind.writeReference,
+          path: resolveReferencePath(referenceName),
+        ),
+    ];
+    final workTreeOperations = [
+      for (final directoryPath
+          in _collectParentDirectories(targetTreeEntries.keys.toList()))
+        GitWorktreeOperation(
+          kind: GitWorktreeOperationKind.createDirectory,
+          path: linkedRepository.resolveWorkTreePath(directoryPath),
+        ),
+      for (final relativePath in targetTreeEntries.keys.toList()..sort())
+        GitWorktreeOperation(
+          kind: GitWorktreeOperationKind.writeWorkTreeFile,
+          path: linkedRepository.resolveWorkTreePath(relativePath),
+        ),
+    ];
+    final operations = <GitWorktreeOperation>[
+      ...metadataOperations,
+      ...workTreeOperations,
+      GitWorktreeOperation(
+        kind: GitWorktreeOperationKind.writeIndex,
+        path: linkedRepository.indexFilePath,
+      ),
+    ];
+    final result = GitWorktreeResult(
+      workTreePath: normalizedWorkTreePath,
+      gitDirectoryPath: linkedGitDirectoryPath,
+      commonDirectoryPath: commonDirectoryPath,
+      objectId: targetObjectId,
+      operations: operations,
+      referenceName: referenceName,
+      detached: referenceName == null,
+      dryRun: dryRun,
+    );
+    if (dryRun) {
+      return result;
+    }
+
+    try {
+      await Directory(normalizedWorkTreePath).create(recursive: true);
+      await Directory(worktreesDirectoryPath).create(recursive: true);
+      await Directory(linkedGitDirectoryPath).create(recursive: true);
+      await File(gitFilePath).writeAsString(
+        'gitdir: $workTreeRelativeGitPath\n',
+        flush: true,
+      );
+      await File(linkedRepository.headFilePath).writeAsString(
+        headFileContents,
+        flush: true,
+      );
+      await File(p.join(linkedGitDirectoryPath, 'commondir')).writeAsString(
+        '$commonDirectoryRelativePath\n',
+        flush: true,
+      );
+      await File(p.join(linkedGitDirectoryPath, 'gitdir')).writeAsString(
+        '$gitFilePath\n',
+        flush: true,
+      );
+      if (referenceName != null) {
+        await writeReference(
+          GitReference.direct(referenceName, targetObjectId),
+        );
+      }
+      await linkedRepository._restoreWorkTreePaths(
+        candidatePaths: targetTreeEntries.keys.toSet(),
+        sourceEntries: targetTreeEntries,
+      );
+      await linkedRepository.writeIndex(
+        targetIndex,
+        codec: GitIndexCodec(checksumAlgorithm: targetIndex.checksumAlgorithm),
+      );
+    } catch (_) {
+      await _rollbackWorktreeCreation(
+        normalizedWorkTreePath,
+        linkedGitDirectoryPath,
+        referenceName: referenceName,
+      );
+      rethrow;
+    }
+
+    return result;
+  }
+
   Future<GitApplyResult> apply(
     Iterable<GitDiffEntry> entries, {
     bool check = false,
@@ -1374,7 +1564,9 @@ final class GitRepository {
         'Reference name must not be empty.',
       );
     }
-    return p.join(gitDirectoryPath, normalized);
+    return normalized == 'HEAD'
+        ? headFilePath
+        : p.join(commonDirectoryPath, normalized);
   }
 
   Future<GitObjectId?> _resolveReferenceObjectId(
@@ -1407,6 +1599,7 @@ final class GitRepository {
       final repository = GitRepository._(
         path: workTreePath,
         gitDirectoryPath: p.normalize(p.absolute(gitDirectory.path)),
+        commonDirectoryPath: p.normalize(p.absolute(gitDirectory.path)),
         bare: false,
       );
       if (await repository.isValid()) {
@@ -1418,9 +1611,12 @@ final class GitRepository {
     if (await gitFile.exists()) {
       final resolvedGitDirectoryPath = await _resolveGitDirectoryPath(gitFile);
       if (resolvedGitDirectoryPath != null) {
+        final resolvedCommonDirectoryPath =
+            await _resolveCommonDirectoryPath(resolvedGitDirectoryPath);
         final repository = GitRepository._(
           path: workTreePath,
           gitDirectoryPath: resolvedGitDirectoryPath,
+          commonDirectoryPath: resolvedCommonDirectoryPath,
           bare: false,
         );
         if (await repository.isValid()) {
@@ -1462,12 +1658,121 @@ final class GitRepository {
     return p.normalize(p.absolute(resolvedPath));
   }
 
+  static Future<String> _resolveCommonDirectoryPath(
+    String gitDirectoryPath,
+  ) async {
+    final commonDirectoryFile = File(p.join(gitDirectoryPath, 'commondir'));
+    if (!await commonDirectoryFile.exists()) {
+      return gitDirectoryPath;
+    }
+
+    final rawPath = (await commonDirectoryFile.readAsString()).trim();
+    if (rawPath.isEmpty) {
+      return gitDirectoryPath;
+    }
+
+    final resolvedPath =
+        p.isAbsolute(rawPath) ? rawPath : p.join(gitDirectoryPath, rawPath);
+    return p.normalize(p.absolute(resolvedPath));
+  }
+
   static String _normalizePath(String value) {
     final trimmed = value.trim();
     if (trimmed.isEmpty) {
       throw ArgumentError.value(value, 'path', 'Path must not be empty.');
     }
     return p.normalize(trimmed);
+  }
+
+  Future<String> _normalizeNewWorkTreePath(String workTreePath) async {
+    final normalized = p.normalize(p.absolute(_normalizePath(workTreePath)));
+    final entityType = await FileSystemEntity.type(
+      normalized,
+      followLinks: false,
+    );
+    if (entityType != FileSystemEntityType.notFound) {
+      throw StateError('Worktree path already exists: $normalized.');
+    }
+
+    final currentPath = p.normalize(p.absolute(path));
+    final sharedPath = p.normalize(p.absolute(commonDirectoryPath));
+    if (_pathsOverlap(normalized, currentPath) ||
+        _pathsOverlap(normalized, sharedPath)) {
+      throw StateError(
+        'Worktree path must not overlap the current repository layout.',
+      );
+    }
+
+    return normalized;
+  }
+
+  Future<String> _allocateWorktreeId(String normalizedWorkTreePath) async {
+    final baseName = p.basename(normalizedWorkTreePath);
+    final sanitizedBaseName = _sanitizeWorktreeId(baseName);
+    final worktreesDirectory = Directory(worktreesDirectoryPath);
+    if (!await worktreesDirectory.exists()) {
+      return sanitizedBaseName;
+    }
+
+    final existingNames = <String>{};
+    await for (final entity
+        in worktreesDirectory.list(recursive: false, followLinks: false)) {
+      existingNames.add(p.basename(entity.path));
+    }
+    if (!existingNames.contains(sanitizedBaseName)) {
+      return sanitizedBaseName;
+    }
+
+    for (var suffix = 2;; suffix++) {
+      final candidate = '$sanitizedBaseName-$suffix';
+      if (!existingNames.contains(candidate)) {
+        return candidate;
+      }
+    }
+  }
+
+  Future<void> _rollbackWorktreeCreation(
+    String workTreePath,
+    String gitDirectoryPath, {
+    String? referenceName,
+  }) async {
+    if (referenceName != null) {
+      await deleteReference(referenceName);
+    }
+
+    final workTreeDirectory = Directory(workTreePath);
+    if (await workTreeDirectory.exists()) {
+      await workTreeDirectory.delete(recursive: true);
+    }
+
+    final gitDirectory = Directory(gitDirectoryPath);
+    if (await gitDirectory.exists()) {
+      await gitDirectory.delete(recursive: true);
+    }
+
+    await _deleteDirectoryIfEmpty(worktreesDirectoryPath);
+  }
+
+  Future<void> _deleteDirectoryIfEmpty(String directoryPath) async {
+    final directory = Directory(directoryPath);
+    if (!await directory.exists()) {
+      return;
+    }
+
+    final children = await directory.list(followLinks: false).toList();
+    if (children.isEmpty) {
+      await directory.delete();
+    }
+  }
+
+  static String _sanitizeWorktreeId(String value) {
+    final normalized = value.replaceAll(RegExp(r'[^A-Za-z0-9._-]+'), '-');
+    final trimmed = normalized.replaceAll(RegExp(r'^-+|-+$'), '');
+    return trimmed.isEmpty ? 'worktree' : trimmed;
+  }
+
+  static bool _pathsOverlap(String left, String right) {
+    return left == right || p.isWithin(left, right) || p.isWithin(right, left);
   }
 
   String _normalizeRelativeWorkTreePath(String relativePath) {
@@ -1491,6 +1796,20 @@ final class GitRepository {
     }
 
     return repositoryRelativePath;
+  }
+
+  static List<String> _collectParentDirectories(List<String> paths) {
+    final directories = <String>{};
+    for (final path in paths) {
+      final segments = p.posix.split(path);
+      for (var index = 1; index < segments.length; index++) {
+        directories.add(p.posix.joinAll(segments.take(index)));
+      }
+    }
+
+    final orderedDirectories = directories.toList()
+      ..sort(_comparePathDepthThenLexicographically);
+    return orderedDirectories;
   }
 
   Future<String> _resolveWritableReferenceName(String referenceName) async {
@@ -2183,7 +2502,8 @@ final class GitRepository {
     List<String> sourceDirectories,
   ) async {
     final rules = <_GitIgnoreRule>[];
-    final infoExcludeFile = File(p.join(gitDirectoryPath, 'info', 'exclude'));
+    final infoExcludeFile =
+        File(p.join(commonDirectoryPath, 'info', 'exclude'));
     if (await infoExcludeFile.exists()) {
       rules.addAll(
         _parseIgnoreRules(

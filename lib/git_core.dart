@@ -29,3 +29,4 @@ export 'src/git_restore.dart';
 export 'src/git_status.dart';
 export 'src/git_tree.dart';
 export 'src/git_tree_codec.dart';
+export 'src/git_worktree.dart';

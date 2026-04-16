@@ -24,8 +24,8 @@ and `mergeBase(...)` plus deterministic and 3-way work tree patch application
 through `apply(...)`, structured conflict results for agents, and unified diff
 parsing/encoding through `GitDiffCodec` plus focused `branch(...)`,
 `branches(...)`, and `checkout(...)` support plus `reset(...)` /
-`restore(...)` history editing helpers rather than shelling out to the Git
-CLI.
+`restore(...)` history editing helpers plus linked `worktree(...)` planning
+with dry-run operation results rather than shelling out to the Git CLI.
 
 ## Initial API
 
@@ -102,7 +102,7 @@ print(head.name);
   Add `reset(...)` and `restore(...)` support on top of refs, index, and
   working tree plumbing, starting with the core `soft`, `mixed`, and `hard`
   behaviors.
-- [ ] Agent-safe workspace flows
+- [x] Agent-safe workspace flows
   Add `worktree(...)`, dry-run modes, stable ordering, atomic updates, and
   structured operation results so coding agents can make and recover from
   changes safely.
