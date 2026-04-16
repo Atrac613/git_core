@@ -6,6 +6,7 @@ export 'src/git_commit_codec.dart';
 export 'src/git_checkout.dart';
 export 'src/git_delta.dart';
 export 'src/git_delta_codec.dart';
+export 'src/git_conflict.dart';
 export 'src/git_diff.dart';
 export 'src/git_diff_codec.dart';
 export 'src/git_fetch.dart';

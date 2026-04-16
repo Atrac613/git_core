@@ -2073,7 +2073,11 @@ void main() {
 
       await readme.writeAsString('different\n');
       await notes.delete();
-      final result = await repository.apply(patch);
+      final result = await repository.apply(
+        patch,
+        recordConflictsInIndex: true,
+      );
+      final conflicts = await repository.conflicts();
 
       expect(result.success, isFalse);
       expect(result.hasConflicts, isTrue);
@@ -2081,6 +2085,11 @@ void main() {
         result.files.firstWhere((file) => file.path == 'README.md').status,
         GitApplyStatus.conflict,
       );
+      expect(conflicts, hasLength(1));
+      expect(conflicts.single.path, 'README.md');
+      expect(conflicts.single.base, isNotNull);
+      expect(conflicts.single.ours, isNotNull);
+      expect(conflicts.single.theirs, isNotNull);
       expect(await readme.readAsString(), 'different\n');
       expect(await notes.exists(), isFalse);
     });
@@ -3135,9 +3144,15 @@ void main() {
       await readme.writeAsString('conflicting\n');
 
       final popResult = await repository.stashPop();
+      final conflicts = await repository.conflicts();
 
       expect(popResult.status, GitStashPopStatus.conflict);
       expect(popResult.dropped, isFalse);
+      expect(conflicts, hasLength(1));
+      expect(conflicts.single.path, 'README.md');
+      expect(conflicts.single.base, isNotNull);
+      expect(conflicts.single.ours, isNotNull);
+      expect(conflicts.single.theirs, isNotNull);
       expect(await readme.readAsString(), 'conflicting\n');
       expect(await repository.stashList(), hasLength(1));
     });
@@ -4382,6 +4397,8 @@ void main() {
       );
 
       final result = await repository.merge('feature');
+      final conflicts = await repository.conflicts();
+      final lsFiles = await repository.lsFiles();
 
       expect(result.status, GitMergeStatus.conflict);
       expect(result.resultObjectId, mainCommitId);
@@ -4396,6 +4413,17 @@ void main() {
       expect(
         result.files.single.conflicts.single.incomingText,
         'two incoming\n',
+      );
+      expect(conflicts, hasLength(1));
+      expect(conflicts.single.path, 'README.md');
+      expect(conflicts.single.base, isNotNull);
+      expect(conflicts.single.ours, isNotNull);
+      expect(conflicts.single.theirs, isNotNull);
+      expect(
+        lsFiles
+            .where((entry) => entry.path == 'README.md')
+            .map((entry) => entry.stage),
+        orderedEquals([1, 2, 3]),
       );
       expect(await repository.resolveReferenceObjectId('refs/heads/main'),
           mainCommitId);

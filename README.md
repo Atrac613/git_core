@@ -142,7 +142,7 @@ print(head.name);
 - [x] Ref and revision ergonomics
   Add focused APIs for tags, richer revision selectors, and higher-level ref
   listing/query helpers without collapsing back into shelling out to `git`.
-- [ ] Conflict and index parity
+- [x] Conflict and index parity
   Preserve and expose more of Git's conflicted index model so merge, apply,
   stash, and future recovery APIs can round-trip unresolved states cleanly.
 - [ ] Compatibility and fixture depth

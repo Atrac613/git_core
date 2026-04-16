@@ -10,6 +10,7 @@ import 'git_clone.dart';
 import 'git_commit.dart';
 import 'git_commit_codec.dart';
 import 'git_checkout.dart';
+import 'git_conflict.dart';
 import 'git_diff.dart';
 import 'git_diff_codec.dart';
 import 'git_fetch.dart';
@@ -471,6 +472,31 @@ final class GitRepository {
 
     tags.sort((left, right) => left.name.compareTo(right.name));
     return tags;
+  }
+
+  Future<List<GitConflictEntry>> conflicts({
+    GitIndex? index,
+    Iterable<String>? pathspecs,
+  }) async {
+    final effectiveIndex = index ?? await readIndex() ?? const GitIndex();
+    final grouped = <String, List<GitIndexEntry>>{};
+    for (final entry in effectiveIndex.entries) {
+      if (entry.stage == 0 || !_pathMatchesAnyPathspec(entry.path, pathspecs)) {
+        continue;
+      }
+      grouped.putIfAbsent(entry.path, () => []).add(entry);
+    }
+
+    final conflicts = <GitConflictEntry>[
+      for (final path in grouped.keys.toList()..sort())
+        GitConflictEntry(
+          path: path,
+          base: _toConflictStageEntry(grouped[path], 1),
+          ours: _toConflictStageEntry(grouped[path], 2),
+          theirs: _toConflictStageEntry(grouped[path], 3),
+        ),
+    ];
+    return conflicts;
   }
 
   Future<GitTag> tag(
@@ -2439,6 +2465,7 @@ final class GitRepository {
         stashEntries,
       ),
       threeWay: true,
+      recordConflictsInIndex: true,
     );
     if (!applyResult.success) {
       return GitStashApplyResult(
@@ -2697,6 +2724,7 @@ final class GitRepository {
     Iterable<GitDiffEntry> entries, {
     bool check = false,
     bool threeWay = false,
+    bool recordConflictsInIndex = false,
   }) async {
     if (bare) {
       throw StateError('Bare repositories do not have a working tree.');
@@ -2729,6 +2757,20 @@ final class GitRepository {
       check: check,
     );
     if (!result.success || check) {
+      if (!check && recordConflictsInIndex && result.hasConflicts) {
+        final currentIndex = await readIndex() ?? const GitIndex();
+        final conflictingPaths = <String>{
+          for (final file in fileResults)
+            if (file.status == GitApplyStatus.conflict) file.path,
+        };
+        await _writeApplyConflictsToIndex(
+          [
+            for (final entry in orderedEntries)
+              if (conflictingPaths.contains(entry.path)) entry,
+          ],
+          currentIndex: currentIndex,
+        );
+      }
       return result;
     }
 
@@ -2743,12 +2785,14 @@ final class GitRepository {
     String patchText, {
     bool check = false,
     bool threeWay = false,
+    bool recordConflictsInIndex = false,
     GitDiffCodec codec = const GitDiffCodec(),
   }) {
     return apply(
       codec.decode(patchText),
       check: check,
       threeWay: threeWay,
+      recordConflictsInIndex: recordConflictsInIndex,
     );
   }
 
@@ -3119,6 +3163,48 @@ final class GitRepository {
     );
 
     if (mergePlan.files.any((file) => !file.merged)) {
+      final conflictPaths = <String>{
+        for (final file in mergePlan.files)
+          if (!file.merged) file.path,
+      };
+      final resolvedCandidatePaths = <String>{
+        ...baseEntries.keys,
+        ...currentEntries.keys,
+        ...incomingEntries.keys,
+      }..removeAll(conflictPaths);
+      final conflictEntries = <String,
+          ({
+        _GitTreeSnapshotEntry? baseEntry,
+        _GitTreeSnapshotEntry? currentEntry,
+        _GitTreeSnapshotEntry? incomingEntry,
+      })>{
+        for (final path in conflictPaths)
+          path: (
+            baseEntry: baseEntries[path],
+            currentEntry: currentEntries[path],
+            incomingEntry: incomingEntries[path],
+          ),
+      };
+      final conflictedIndex = await _buildIndexWithConflictUpdates(
+        currentIndex,
+        algorithm: currentObjectId.algorithm,
+        resolvedCandidatePaths: resolvedCandidatePaths,
+        resolvedEntries: mergePlan.entries,
+        conflictEntries: conflictEntries,
+      );
+      await writeIndex(
+        conflictedIndex,
+        codec: GitIndexCodec(
+          checksumAlgorithm: conflictedIndex.checksumAlgorithm,
+        ),
+      );
+      await _restoreWorkTreePaths(
+        candidatePaths: resolvedCandidatePaths,
+        sourceEntries: {
+          for (final entry in mergePlan.entries.entries)
+            if (!conflictPaths.contains(entry.key)) entry.key: entry.value,
+        },
+      );
       return GitMergeResult(
         status: GitMergeStatus.conflict,
         referenceName: writableReferenceName,
@@ -4088,6 +4174,25 @@ final class GitRepository {
     return referenceName.startsWith('refs/')
         ? referenceName.substring('refs/'.length)
         : referenceName;
+  }
+
+  static GitConflictStageEntry? _toConflictStageEntry(
+    List<GitIndexEntry>? entries,
+    int stage,
+  ) {
+    if (entries == null) {
+      return null;
+    }
+    for (final entry in entries) {
+      if (entry.stage == stage) {
+        return GitConflictStageEntry(
+          stage: stage,
+          objectId: entry.objectId,
+          mode: entry.mode,
+        );
+      }
+    }
+    return null;
   }
 
   static String? _matchRefSpecPattern(String pattern, String referenceName) {
@@ -6806,10 +6911,137 @@ final class GitRepository {
     return updatedIndex;
   }
 
+  Future<GitIndex> _buildIndexWithConflictUpdates(
+    GitIndex currentIndex, {
+    required GitHashAlgorithm algorithm,
+    required Set<String> resolvedCandidatePaths,
+    required Map<String, _GitTreeSnapshotEntry> resolvedEntries,
+    required Map<
+            String,
+            ({
+              _GitTreeSnapshotEntry? baseEntry,
+              _GitTreeSnapshotEntry? currentEntry,
+              _GitTreeSnapshotEntry? incomingEntry,
+            })>
+        conflictEntries,
+  }) async {
+    var updatedIndex = GitIndex(
+      version: currentIndex.version,
+      checksumAlgorithm: algorithm,
+      entries: [
+        for (final entry in currentIndex.entries)
+          if (!resolvedCandidatePaths.contains(entry.path) &&
+              !conflictEntries.containsKey(entry.path))
+            entry,
+      ],
+      extensions: currentIndex.extensions,
+    );
+
+    for (final path in resolvedCandidatePaths.toList()..sort()) {
+      if (resolvedEntries[path] case final resolvedEntry?) {
+        updatedIndex = updatedIndex.withEntry(
+          await _createIndexEntryFromTreeSnapshot(
+            path,
+            resolvedEntry,
+          ),
+        );
+      }
+    }
+
+    for (final path in conflictEntries.keys.toList()..sort()) {
+      final conflict = conflictEntries[path]!;
+      if (conflict.baseEntry case final baseEntry?) {
+        updatedIndex = updatedIndex.withEntry(
+          await _createIndexEntryFromTreeSnapshot(
+            path,
+            baseEntry,
+            stage: 1,
+          ),
+          replaceConflictedStages: false,
+        );
+      }
+      if (conflict.currentEntry case final currentEntry?) {
+        updatedIndex = updatedIndex.withEntry(
+          await _createIndexEntryFromTreeSnapshot(
+            path,
+            currentEntry,
+            stage: 2,
+          ),
+          replaceConflictedStages: false,
+        );
+      }
+      if (conflict.incomingEntry case final incomingEntry?) {
+        updatedIndex = updatedIndex.withEntry(
+          await _createIndexEntryFromTreeSnapshot(
+            path,
+            incomingEntry,
+            stage: 3,
+          ),
+          replaceConflictedStages: false,
+        );
+      }
+    }
+
+    return updatedIndex;
+  }
+
+  Future<void> _writeApplyConflictsToIndex(
+    List<GitDiffEntry> entries, {
+    required GitIndex currentIndex,
+  }) async {
+    final algorithm = currentIndex.checksumAlgorithm;
+    final conflictEntries = <String,
+        ({
+      _GitTreeSnapshotEntry? baseEntry,
+      _GitTreeSnapshotEntry? currentEntry,
+      _GitTreeSnapshotEntry? incomingEntry,
+    })>{};
+
+    for (final entry in entries) {
+      final absolutePath = resolveWorkTreePath(entry.path);
+      final entityType = await FileSystemEntity.type(
+        absolutePath,
+        followLinks: false,
+      );
+      final currentEntry = entityType == FileSystemEntityType.notFound
+          ? null
+          : await _snapshotEntryFromWorkTreePath(
+              entry.path,
+              algorithm: algorithm,
+            );
+      conflictEntries[entry.path] = (
+        baseEntry: await _treeSnapshotEntryFromDiffSide(
+          entry.oldObjectId,
+          entry.oldBytes,
+          entry.oldMode,
+          algorithm: algorithm,
+        ),
+        currentEntry: currentEntry,
+        incomingEntry: await _incomingTreeSnapshotEntryFromDiff(
+          entry,
+          algorithm: algorithm,
+        ),
+      );
+    }
+
+    final updatedIndex = await _buildIndexWithConflictUpdates(
+      currentIndex,
+      algorithm: algorithm,
+      resolvedCandidatePaths: const <String>{},
+      resolvedEntries: const <String, _GitTreeSnapshotEntry>{},
+      conflictEntries: conflictEntries,
+    );
+    await writeIndex(
+      updatedIndex,
+      codec: GitIndexCodec(checksumAlgorithm: updatedIndex.checksumAlgorithm),
+    );
+  }
+
   Future<GitIndexEntry> _createIndexEntryFromTreeSnapshot(
     String relativePath,
-    _GitTreeSnapshotEntry entry,
-  ) async {
+    _GitTreeSnapshotEntry entry, {
+    int stage = 0,
+  }) async {
     final fileSize = (await _readBlobObjectBytes(entry.objectId)).length;
 
     return GitIndexEntry(
@@ -6831,6 +7063,112 @@ final class GitRepository {
       fileSize: fileSize,
       objectId: entry.objectId,
       path: relativePath,
+      stage: stage,
+    );
+  }
+
+  Future<_GitTreeSnapshotEntry?> _treeSnapshotEntryFromDiffSide(
+    GitObjectId? objectId,
+    List<int>? bytes,
+    String? mode, {
+    required GitHashAlgorithm algorithm,
+  }) async {
+    if (mode == null) {
+      return null;
+    }
+    if (objectId != null && await readObject(objectId) != null) {
+      return _GitTreeSnapshotEntry(
+        objectId: objectId,
+        mode: mode,
+      );
+    }
+    if (bytes == null) {
+      return null;
+    }
+
+    return _GitTreeSnapshotEntry(
+      objectId: await writeLooseObject(
+        GitObject.blob(bytes),
+        algorithm: algorithm,
+      ),
+      mode: mode,
+    );
+  }
+
+  Future<_GitTreeSnapshotEntry?> _incomingTreeSnapshotEntryFromDiff(
+    GitDiffEntry entry, {
+    required GitHashAlgorithm algorithm,
+  }) async {
+    if (entry.newMode == null) {
+      return null;
+    }
+    if (entry.binary) {
+      return _treeSnapshotEntryFromDiffSide(
+        entry.newObjectId,
+        entry.newBytes,
+        entry.newMode,
+        algorithm: algorithm,
+      );
+    }
+    if (entry.newObjectId != null &&
+        await readObject(entry.newObjectId!) != null) {
+      return _GitTreeSnapshotEntry(
+        objectId: entry.newObjectId!,
+        mode: entry.newMode!,
+      );
+    }
+
+    final baseText = switch (entry.changeType) {
+      GitDiffChangeType.added => '',
+      GitDiffChangeType.modified ||
+      GitDiffChangeType.deleted =>
+        entry.oldObjectId == null
+            ? null
+            : _decodeApplyText(await _readBlobObjectBytes(entry.oldObjectId!)),
+    };
+    if (baseText == null) {
+      return null;
+    }
+
+    final incomingText = entry.changeType == GitDiffChangeType.deleted
+        ? null
+        : _applyDiffHunksToText(baseText, entry.hunks);
+    if (incomingText == null) {
+      return null;
+    }
+
+    return _GitTreeSnapshotEntry(
+      objectId: await writeLooseObject(
+        GitObject.blob(utf8.encode(incomingText)),
+        algorithm: algorithm,
+      ),
+      mode: entry.newMode!,
+    );
+  }
+
+  Future<_GitTreeSnapshotEntry?> _snapshotEntryFromWorkTreePath(
+    String relativePath, {
+    required GitHashAlgorithm algorithm,
+  }) async {
+    final absolutePath = resolveWorkTreePath(relativePath);
+    final entityType = await FileSystemEntity.type(
+      absolutePath,
+      followLinks: false,
+    );
+    if (entityType == FileSystemEntityType.notFound) {
+      return null;
+    }
+
+    final entry = await _readWorkTreeEntry(
+      relativePath,
+      algorithm: algorithm,
+    );
+    return _GitTreeSnapshotEntry(
+      objectId: await writeLooseObject(
+        GitObject.blob(entry.bytes),
+        algorithm: algorithm,
+      ),
+      mode: entry.mode,
     );
   }
 
