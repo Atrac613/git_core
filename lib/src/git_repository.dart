@@ -262,6 +262,48 @@ final class GitRepository {
     );
   }
 
+  Future<List<int>> exportPack(
+    Iterable<GitObjectId> objectIds,
+  ) {
+    return _exportPackForObjectIds(
+      objectIds.toList(),
+      objectReader: readObject,
+    );
+  }
+
+  Stream<List<int>> exportPackStream(
+    Iterable<GitObjectId> objectIds, {
+    int chunkSize = 64 * 1024,
+  }) async* {
+    if (chunkSize <= 0) {
+      throw ArgumentError.value(
+        chunkSize,
+        'chunkSize',
+        'Chunk size must be positive.',
+      );
+    }
+
+    final packBytes = await exportPack(objectIds);
+    for (var offset = 0; offset < packBytes.length; offset += chunkSize) {
+      final end = offset + chunkSize < packBytes.length
+          ? offset + chunkSize
+          : packBytes.length;
+      yield packBytes.sublist(offset, end);
+    }
+  }
+
+  Future<int> importPackBytes(List<int> packBytes) {
+    return _importPackBytes(packBytes);
+  }
+
+  Future<int> importPackStream(Stream<List<int>> packByteStream) async {
+    final chunks = <int>[];
+    await for (final chunk in packByteStream) {
+      chunks.addAll(chunk);
+    }
+    return _importPackBytes(chunks);
+  }
+
   Future<GitObjectId> writeLooseObject(
     GitObject object, {
     GitHashAlgorithm algorithm = GitHashAlgorithm.sha1,

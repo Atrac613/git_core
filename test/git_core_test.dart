@@ -1088,6 +1088,104 @@ void main() {
       expect(restored.bytes, orderedEquals('hello'.codeUnits));
     });
 
+    test('exports and imports a pack of selected objects', () async {
+      final sourceFixture = await _createWorkTreeRepository();
+      final targetFixture = await _createWorkTreeRepository();
+      addTearDown(() => sourceFixture.workTree.delete(recursive: true));
+      addTearDown(() => targetFixture.workTree.delete(recursive: true));
+
+      final sourceRepository = sourceFixture.repository;
+      final targetRepository = targetFixture.repository;
+      await File(p.join(sourceFixture.workTree.path, 'README.md'))
+          .writeAsString(
+        'pack exchange\n',
+      );
+      await sourceRepository.add(['README.md']);
+      final commitId = await sourceRepository.commit(
+        author: _signature(1700000000),
+        message: 'Pack exchange\n',
+      );
+      final commit = const GitCommitCodec().decode(
+        (await sourceRepository.readObject(commitId))!.bytes,
+      );
+      final treeEntries = const GitTreeCodec().decode(
+        (await sourceRepository.readObject(commit.tree))!.bytes,
+      );
+      final blobId = treeEntries.single.objectId;
+
+      final packBytes = await sourceRepository.exportPack([
+        blobId,
+        commit.tree,
+        commitId,
+      ]);
+      final importedCount = await targetRepository.importPackBytes(packBytes);
+
+      expect(importedCount, 3);
+      expect(
+        (await targetRepository.readObject(commitId))?.type,
+        GitObjectType.commit,
+      );
+      expect(
+        (await targetRepository.readObject(commit.tree))?.type,
+        GitObjectType.tree,
+      );
+      expect(
+        (await targetRepository.readObject(blobId))?.bytes,
+        orderedEquals('pack exchange\n'.codeUnits),
+      );
+    });
+
+    test('exports and imports pack streams in chunks', () async {
+      final sourceFixture = await _createWorkTreeRepository();
+      final targetFixture = await _createWorkTreeRepository();
+      addTearDown(() => sourceFixture.workTree.delete(recursive: true));
+      addTearDown(() => targetFixture.workTree.delete(recursive: true));
+
+      final sourceRepository = sourceFixture.repository;
+      final targetRepository = targetFixture.repository;
+      await File(p.join(sourceFixture.workTree.path, 'README.md'))
+          .writeAsString(
+        'stream exchange\n',
+      );
+      await sourceRepository.add(['README.md']);
+      final commitId = await sourceRepository.commit(
+        author: _signature(1700000100),
+        message: 'Pack stream\n',
+      );
+      final commit = const GitCommitCodec().decode(
+        (await sourceRepository.readObject(commitId))!.bytes,
+      );
+      final treeEntries = const GitTreeCodec().decode(
+        (await sourceRepository.readObject(commit.tree))!.bytes,
+      );
+      final blobId = treeEntries.single.objectId;
+
+      final packStream = sourceRepository.exportPackStream(
+        [blobId, commit.tree, commitId],
+        chunkSize: 11,
+      );
+      final importedCount = await targetRepository.importPackStream(packStream);
+
+      expect(importedCount, 3);
+      expect(
+        (await targetRepository.readObject(blobId))?.bytes,
+        orderedEquals('stream exchange\n'.codeUnits),
+      );
+    });
+
+    test('rejects non-positive export pack stream chunk sizes', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      await expectLater(
+        fixture.repository.exportPackStream(
+          const <GitObjectId>[],
+          chunkSize: 0,
+        ).toList(),
+        throwsArgumentError,
+      );
+    });
+
     test('supports end-to-end sha256 repositories and remotes', () async {
       final localFixture = await _createWorkTreeRepository();
       final remoteFixture = await _createBareRepository();
