@@ -252,6 +252,103 @@ void main() {
     });
   });
 
+  group('GitIndexCodec', () {
+    test('encodes and decodes a version 2 index with extensions', () {
+      final index = GitIndex(
+        entries: [
+          GitIndexEntry(
+            ctimeSeconds: 1700000000,
+            ctimeNanoseconds: 123,
+            mtimeSeconds: 1700000001,
+            mtimeNanoseconds: 456,
+            device: 1,
+            inode: 2,
+            mode: 0x81a4,
+            userId: 501,
+            groupId: 20,
+            fileSize: 128,
+            objectId: GitObjectId.fromHex(
+              '0123456789abcdef0123456789abcdef01234567',
+            ),
+            path: 'README.md',
+          ),
+          GitIndexEntry(
+            ctimeSeconds: 1700000002,
+            ctimeNanoseconds: 789,
+            mtimeSeconds: 1700000003,
+            mtimeNanoseconds: 321,
+            device: 3,
+            inode: 4,
+            mode: 0x81ed,
+            userId: 501,
+            groupId: 20,
+            fileSize: 256,
+            objectId: GitObjectId.fromHex(
+              '89abcdef0123456789abcdef0123456789abcdef',
+            ),
+            path: 'lib/main.dart',
+          ),
+        ],
+        extensions: [
+          GitIndexExtension(signature: 'TREE', data: [1, 2, 3]),
+        ],
+      );
+
+      final decoded = const GitIndexCodec().decode(
+        const GitIndexCodec().encode(index),
+      );
+
+      expect(decoded.version, 2);
+      expect(decoded.checksumAlgorithm, GitHashAlgorithm.sha1);
+      expect(decoded.objectCount, 2);
+      expect(decoded.checksum, isNotNull);
+      expect(decoded.entryForPath('README.md'), isNotNull);
+      expect(decoded.entryForPath('lib/main.dart')!.mode, 0x81ed);
+      expect(decoded.extensions, hasLength(1));
+      expect(decoded.extensions.single.signature, 'TREE');
+      expect(decoded.extensions.single.data, orderedEquals([1, 2, 3]));
+    });
+
+    test('supports version 3 extended entry flags with sha256 object ids', () {
+      final index = GitIndex(
+        version: 3,
+        checksumAlgorithm: GitHashAlgorithm.sha256,
+        entries: [
+          GitIndexEntry(
+            ctimeSeconds: 1700000000,
+            ctimeNanoseconds: 1,
+            mtimeSeconds: 1700000001,
+            mtimeNanoseconds: 2,
+            device: 5,
+            inode: 6,
+            mode: 0x81a4,
+            userId: 1000,
+            groupId: 1000,
+            fileSize: 12,
+            objectId: GitObjectId.fromHex(
+              '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+            ),
+            path: 'lib/src/git_index.dart',
+            skipWorktree: true,
+            intentToAdd: true,
+          ),
+        ],
+      );
+
+      final codec = const GitIndexCodec(
+        checksumAlgorithm: GitHashAlgorithm.sha256,
+      );
+      final decoded = codec.decode(codec.encode(index));
+
+      expect(decoded.version, 3);
+      expect(decoded.checksumAlgorithm, GitHashAlgorithm.sha256);
+      expect(decoded.checksum!.isSha256, isTrue);
+      expect(decoded.entries.single.skipWorktree, isTrue);
+      expect(decoded.entries.single.intentToAdd, isTrue);
+      expect(decoded.entries.single.objectId.isSha256, isTrue);
+    });
+  });
+
   group('GitPackCodec', () {
     test('encodes and decodes a pack with non-delta objects', () {
       final pack = GitPack(
@@ -562,6 +659,7 @@ void main() {
       expect(repository.bare, isFalse);
       expect(repository.gitDirectoryPath, '/tmp/example/.git');
       expect(repository.headFilePath, '/tmp/example/.git/HEAD');
+      expect(repository.indexFilePath, '/tmp/example/.git/index');
       expect(repository.objectDirectoryPath, '/tmp/example/.git/objects');
       expect(repository.referenceDirectoryPath, '/tmp/example/.git/refs');
     });
@@ -571,6 +669,7 @@ void main() {
 
       expect(repository.bare, isTrue);
       expect(repository.gitDirectoryPath, '/tmp/example.git');
+      expect(repository.indexFilePath, '/tmp/example.git/index');
       expect(repository.objectDirectoryPath, '/tmp/example.git/objects');
     });
 
@@ -748,6 +847,50 @@ void main() {
       expect(restored, isNotNull);
       expect(restored!.isDirect, isTrue);
       expect(restored.objectId, objectId);
+    });
+
+    test('writes and reads a git index file', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final index = GitIndex(
+        entries: [
+          GitIndexEntry(
+            ctimeSeconds: 1700000000,
+            ctimeNanoseconds: 10,
+            mtimeSeconds: 1700000001,
+            mtimeNanoseconds: 20,
+            device: 1,
+            inode: 2,
+            mode: 0x81a4,
+            userId: 501,
+            groupId: 20,
+            fileSize: 5,
+            objectId: GitObjectId.fromHex(
+              '0123456789abcdef0123456789abcdef01234567',
+            ),
+            path: 'README.md',
+          ),
+        ],
+      );
+
+      await repository.writeIndex(index);
+      final restored = await repository.readIndex();
+
+      expect(await File(repository.indexFilePath).exists(), isTrue);
+      expect(restored, isNotNull);
+      expect(restored!.entryForPath('README.md'), isNotNull);
+      expect(restored.checksum, isNotNull);
+    });
+
+    test('returns null when the git index file does not exist', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+
+      expect(await repository.readIndex(), isNull);
     });
 
     test('writes and reads a symbolic reference', () async {

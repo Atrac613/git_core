@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import 'git_hash_algorithm.dart';
+import 'git_index.dart';
+import 'git_index_codec.dart';
 import 'git_loose_object_codec.dart';
 import 'git_object.dart';
 import 'git_object_id.dart';
@@ -42,6 +44,8 @@ final class GitRepository {
   String get objectDirectoryPath => p.join(gitDirectoryPath, 'objects');
 
   String get referenceDirectoryPath => p.join(gitDirectoryPath, 'refs');
+
+  String get indexFilePath => p.join(gitDirectoryPath, 'index');
 
   String resolveLooseObjectPath(GitObjectId objectId) {
     final directoryName = objectId.hex.substring(0, 2);
@@ -139,6 +143,27 @@ final class GitRepository {
 
   Future<GitObjectId?> resolveReferenceObjectId(String referenceName) {
     return _resolveReferenceObjectId(referenceName, <String>{});
+  }
+
+  Future<GitIndex?> readIndex({
+    GitIndexCodec codec = const GitIndexCodec(),
+  }) async {
+    final indexFile = File(indexFilePath);
+    if (!await indexFile.exists()) {
+      return null;
+    }
+
+    final bytes = await indexFile.readAsBytes();
+    return codec.decode(bytes);
+  }
+
+  Future<void> writeIndex(
+    GitIndex index, {
+    GitIndexCodec codec = const GitIndexCodec(),
+  }) async {
+    final indexFile = File(indexFilePath);
+    await indexFile.parent.create(recursive: true);
+    await indexFile.writeAsBytes(codec.encode(index), flush: true);
   }
 
   String resolveReferencePath(String referenceName) {
