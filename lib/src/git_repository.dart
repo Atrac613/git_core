@@ -2797,17 +2797,14 @@ final class GitRepository {
       incomingObjectId.hex,
       commitCodec: commitCodec,
     );
-    if (baseObjectId == null) {
-      throw StateError(
-        'Merging unrelated histories is not yet supported.',
-      );
-    }
 
-    final baseEntries = await _readCommitTreeEntries(
-      baseObjectId,
-      commitCodec: commitCodec,
-      treeCodec: treeCodec,
-    );
+    final baseEntries = baseObjectId == null
+        ? const <String, _GitTreeSnapshotEntry>{}
+        : await _readCommitTreeEntries(
+            baseObjectId,
+            commitCodec: commitCodec,
+            treeCodec: treeCodec,
+          );
     final currentEntries = await _readCommitTreeEntries(
       currentObjectId,
       commitCodec: commitCodec,
@@ -4453,12 +4450,8 @@ final class GitRepository {
     required bool threeWay,
   }) async {
     if (entry.binary) {
-      return _GitApplyPlan(
-        result: GitApplyFileResult(
-          path: entry.path,
-          status: GitApplyStatus.unsupported,
-          message: 'Binary patch application is not yet supported.',
-        ),
+      return _planBinaryApplyEntry(
+        entry,
       );
     }
 
@@ -4469,7 +4462,7 @@ final class GitRepository {
           path: entry.path,
           status: GitApplyStatus.unsupported,
           message:
-              'Patch modes other than regular files and symlinks are not yet supported.',
+              'Patch modes other than regular files, executables, and symlinks are not yet supported.',
         ),
       );
     }
@@ -4541,7 +4534,7 @@ final class GitRepository {
           path: entry.path,
           mode: entry.newMode,
           delete: entry.changeType == GitDiffChangeType.deleted,
-          text: patchedText,
+          bytes: utf8.encode(patchedText),
         ),
       );
     }
@@ -4564,6 +4557,146 @@ final class GitRepository {
             'Current file contents did not match the expected patch context.',
       ),
     );
+  }
+
+  Future<_GitApplyPlan> _planBinaryApplyEntry(
+    GitDiffEntry entry,
+  ) async {
+    final absolutePath = resolveWorkTreePath(entry.path);
+    final entityType = await FileSystemEntity.type(
+      absolutePath,
+      followLinks: false,
+    );
+    if (entityType == FileSystemEntityType.directory) {
+      return _GitApplyPlan(
+        result: GitApplyFileResult(
+          path: entry.path,
+          status: GitApplyStatus.unsupported,
+          message: 'Patch application does not target directories.',
+        ),
+      );
+    }
+
+    final exists = entityType != FileSystemEntityType.notFound;
+    final currentBytes =
+        exists ? await _readWorkTreeFileBytes(entry.path) : null;
+    final expectedOldBytes = await _resolveApplyBytes(
+      entry.oldBytes,
+      entry.oldObjectId,
+    );
+    final replacementBytes = await _resolveApplyBytes(
+      entry.newBytes,
+      entry.newObjectId,
+    );
+
+    switch (entry.changeType) {
+      case GitDiffChangeType.added:
+        if (exists) {
+          return _GitApplyPlan(
+            result: GitApplyFileResult(
+              path: entry.path,
+              status: GitApplyStatus.conflict,
+              message:
+                  'Expected the target path to be absent before applying the patch.',
+            ),
+          );
+        }
+        if (replacementBytes == null) {
+          return _GitApplyPlan(
+            result: GitApplyFileResult(
+              path: entry.path,
+              status: GitApplyStatus.unsupported,
+              message: 'Binary patch data was not available for this entry.',
+            ),
+          );
+        }
+      case GitDiffChangeType.modified:
+        if (!exists) {
+          return _GitApplyPlan(
+            result: GitApplyFileResult(
+              path: entry.path,
+              status: GitApplyStatus.conflict,
+              message:
+                  'Expected the target path to exist before applying the patch.',
+            ),
+          );
+        }
+        if (expectedOldBytes == null || replacementBytes == null) {
+          return _GitApplyPlan(
+            result: GitApplyFileResult(
+              path: entry.path,
+              status: GitApplyStatus.unsupported,
+              message: 'Binary patch data was not available for this entry.',
+            ),
+          );
+        }
+        if (!_listEquals(currentBytes, expectedOldBytes)) {
+          return _GitApplyPlan(
+            result: GitApplyFileResult(
+              path: entry.path,
+              status: GitApplyStatus.conflict,
+              message:
+                  'Current file contents did not match the expected binary base.',
+            ),
+          );
+        }
+      case GitDiffChangeType.deleted:
+        if (!exists) {
+          return _GitApplyPlan(
+            result: GitApplyFileResult(
+              path: entry.path,
+              status: GitApplyStatus.conflict,
+              message:
+                  'Expected the target path to exist before applying the patch.',
+            ),
+          );
+        }
+        if (expectedOldBytes == null) {
+          return _GitApplyPlan(
+            result: GitApplyFileResult(
+              path: entry.path,
+              status: GitApplyStatus.unsupported,
+              message: 'Binary patch data was not available for this entry.',
+            ),
+          );
+        }
+        if (!_listEquals(currentBytes, expectedOldBytes)) {
+          return _GitApplyPlan(
+            result: GitApplyFileResult(
+              path: entry.path,
+              status: GitApplyStatus.conflict,
+              message:
+                  'Current file contents did not match the expected binary base.',
+            ),
+          );
+        }
+    }
+
+    return _GitApplyPlan(
+      result: GitApplyFileResult(
+        path: entry.path,
+        status: GitApplyStatus.applied,
+      ),
+      writePlan: _GitApplyWritePlan(
+        path: entry.path,
+        mode: entry.newMode,
+        delete: entry.changeType == GitDiffChangeType.deleted,
+        bytes: replacementBytes,
+      ),
+    );
+  }
+
+  Future<List<int>?> _resolveApplyBytes(
+    List<int>? capturedBytes,
+    GitObjectId? objectId,
+  ) async {
+    if (capturedBytes != null) {
+      return capturedBytes;
+    }
+    if (objectId == null) {
+      return null;
+    }
+    return _readBlobObjectBytes(objectId);
   }
 
   Future<_GitApplyPlan?> _planThreeWayApplyEntry(
@@ -4629,7 +4762,7 @@ final class GitRepository {
         path: entry.path,
         mode: entry.newMode,
         delete: false,
-        text: mergeResult.mergedText,
+        bytes: utf8.encode(mergeResult.mergedText),
       ),
     );
   }
@@ -4650,6 +4783,21 @@ final class GitRepository {
     } on FormatException {
       return null;
     }
+  }
+
+  static bool _listEquals(List<int>? left, List<int>? right) {
+    if (identical(left, right)) {
+      return true;
+    }
+    if (left == null || right == null || left.length != right.length) {
+      return false;
+    }
+    for (var index = 0; index < left.length; index++) {
+      if (left[index] != right[index]) {
+        return false;
+      }
+    }
+    return true;
   }
 
   static String? _applyDiffHunksToText(
@@ -4925,12 +5073,14 @@ final class GitRepository {
     await parentDirectory.create(recursive: true);
 
     if (writePlan.mode == '120000') {
-      await Link(absolutePath).create(writePlan.text);
+      await Link(absolutePath).create(
+        String.fromCharCodes(writePlan.bytes ?? const <int>[]),
+      );
       return;
     }
 
-    await File(absolutePath).writeAsString(
-      writePlan.text,
+    await File(absolutePath).writeAsBytes(
+      writePlan.bytes ?? const <int>[],
       flush: true,
     );
   }
@@ -5751,10 +5901,9 @@ final class GitRepository {
         entry: null,
         fileResult: GitMergeFileResult(
           path: path,
-          status: GitMergeFileStatus.unsupported,
+          status: GitMergeFileStatus.conflict,
           message:
-              'Merge currently requires matching file modes when both sides '
-              'change the same path.',
+              'Merge detected incompatible file mode changes on both sides.',
         ),
       );
     }
@@ -5763,10 +5912,9 @@ final class GitRepository {
         entry: null,
         fileResult: GitMergeFileResult(
           path: path,
-          status: GitMergeFileStatus.unsupported,
+          status: GitMergeFileStatus.conflict,
           message:
-              'Merge currently supports UTF-8 text files only when both sides '
-              'change the same path.',
+              'Merge detected non-text changes on both sides of this path.',
         ),
       );
     }
@@ -5779,10 +5927,9 @@ final class GitRepository {
         entry: null,
         fileResult: GitMergeFileResult(
           path: path,
-          status: GitMergeFileStatus.unsupported,
+          status: GitMergeFileStatus.conflict,
           message:
-              'Merge currently supports UTF-8 text files only when both sides '
-              'change the same path.',
+              'Merge detected non-text changes on both sides of this path.',
         ),
       );
     }
@@ -6389,6 +6536,8 @@ final class GitRepository {
       newMode: newMode,
       oldObjectId: oldObjectId,
       newObjectId: newObjectId,
+      oldBytes: binary ? oldBytes : null,
+      newBytes: binary ? newBytes : null,
       binary: binary,
       hunks: binary
           ? const []
@@ -6645,13 +6794,13 @@ final class _GitApplyWritePlan {
     required this.path,
     required this.mode,
     required this.delete,
-    required this.text,
+    this.bytes,
   });
 
   final String path;
   final String? mode;
   final bool delete;
-  final String text;
+  final List<int>? bytes;
 }
 
 final class _GitThreeWayMergeResult {

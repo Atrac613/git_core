@@ -46,6 +46,8 @@ final class GitDiffEntry {
     this.newMode,
     this.oldObjectId,
     this.newObjectId,
+    this.oldBytes,
+    this.newBytes,
     this.binary = false,
     this.hunks = const [],
   });
@@ -56,6 +58,8 @@ final class GitDiffEntry {
   final String? newMode;
   final GitObjectId? oldObjectId;
   final GitObjectId? newObjectId;
+  final List<int>? oldBytes;
+  final List<int>? newBytes;
   final bool binary;
   final List<GitDiffHunk> hunks;
 }

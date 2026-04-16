@@ -1848,6 +1848,29 @@ void main() {
       expect(entries.single.hunks, isEmpty);
     });
 
+    test('applies binary diffs using captured blob bytes', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final file = File(p.join(fixture.workTree.path, 'image.bin'));
+      await file.writeAsBytes([0, 1, 2, 3]);
+      await repository.add(['image.bin']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Add binary file\n',
+      );
+
+      await file.writeAsBytes([0, 1, 2, 4]);
+      final patch = await repository.diff();
+
+      await file.writeAsBytes([0, 1, 2, 3]);
+      final result = await repository.apply(patch);
+
+      expect(result.success, isTrue);
+      expect(await file.readAsBytes(), [0, 1, 2, 4]);
+    });
+
     test('applies a modified text patch to the working tree', () async {
       final fixture = await _createWorkTreeRepository();
       addTearDown(() => fixture.workTree.delete(recursive: true));
@@ -3978,6 +4001,95 @@ void main() {
       expect(await repository.resolveReferenceObjectId('refs/heads/feature'),
           featureCommitId);
       expect(await readme.readAsString(), 'one\ntwo ours\nthree\n');
+    });
+
+    test('merges unrelated histories when paths do not overlap', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      final notes = File(p.join(fixture.workTree.path, 'NOTES.md'));
+      await readme.writeAsString('main\n');
+      await repository.add(['README.md']);
+      final mainCommitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'Main root\n',
+      );
+
+      await notes.writeAsString('side\n');
+      final notesEntry = await repository.createIndexEntryFromWorkTreePath(
+        'NOTES.md',
+      );
+      final sideCommitId = await repository.commitIndex(
+        GitIndex(
+          checksumAlgorithm: notesEntry.objectId.algorithm,
+          entries: [notesEntry],
+        ),
+        author: _signature(1700000100),
+        message: 'Side root\n',
+        referenceName: 'refs/heads/side',
+        parents: const [],
+      );
+      await notes.delete();
+
+      final result = await repository.merge(
+        'side',
+        author: _signature(1700000200),
+      );
+      final mergeObject = await repository.show(result.resultObjectId!.hex);
+      final mergeCommit = const GitCommitCodec().decode(mergeObject!.bytes);
+
+      expect(result.status, GitMergeStatus.merged);
+      expect(result.baseObjectId, isNull);
+      expect(result.currentObjectId, mainCommitId);
+      expect(result.incomingObjectId, sideCommitId);
+      expect(mergeCommit.parents, [mainCommitId, sideCommitId]);
+      expect(await readme.readAsString(), 'main\n');
+      expect(await notes.readAsString(), 'side\n');
+    });
+
+    test('returns conflicts instead of unsupported for binary merges',
+        () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final image = File(p.join(fixture.workTree.path, 'image.bin'));
+      await image.writeAsBytes([0, 1, 2]);
+      await repository.add(['image.bin']);
+      final baseCommitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'Base image\n',
+      );
+
+      await repository.branch('feature');
+      await image.writeAsBytes([0, 1, 3]);
+      final featureIndex = await repository.add(['image.bin']);
+      await repository.commitIndex(
+        featureIndex,
+        author: _signature(1700000100),
+        message: 'Feature image\n',
+        referenceName: 'refs/heads/feature',
+        parents: [baseCommitId],
+      );
+
+      await image.writeAsBytes([0, 1, 4]);
+      await repository.add(['image.bin']);
+      await repository.commit(
+        author: _signature(1700000200),
+        message: 'Main image\n',
+      );
+
+      final result = await repository.merge(
+        'feature',
+        author: _signature(1700000300),
+      );
+
+      expect(result.status, GitMergeStatus.conflict);
+      expect(result.hasUnsupported, isFalse);
+      expect(result.files.single.status, GitMergeFileStatus.conflict);
+      expect(result.files.single.message, contains('non-text'));
     });
 
     test('creates a linked worktree with a new branch', () async {
