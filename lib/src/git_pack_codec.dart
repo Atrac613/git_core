@@ -143,6 +143,7 @@ final class GitPackCodec {
   }
 
   GitPackEntry _decodeEntry(archive.InputStream input) {
+    final offset = input.position;
     final header = decodeGitPackEntryHeader(input);
 
     switch (header.type) {
@@ -159,6 +160,7 @@ final class GitPackCodec {
         }
         return GitPackObjectEntry(
           GitObject(header.type.objectType!, body),
+          offset: offset,
         );
       case GitPackEntryType.offsetDelta:
         final baseOffsetDistance = decodeGitPackOffsetDistance(input);
@@ -167,6 +169,7 @@ final class GitPackCodec {
           baseOffsetDistance: baseOffsetDistance,
           deltaBytes: deltaBytes,
           objectSize: header.objectSize,
+          offset: offset,
         );
       case GitPackEntryType.referenceDelta:
         final baseObjectId = GitObjectId.fromBytes(
@@ -177,6 +180,7 @@ final class GitPackCodec {
           baseObjectId: baseObjectId,
           deltaBytes: deltaBytes,
           objectSize: header.objectSize,
+          offset: offset,
         );
     }
   }

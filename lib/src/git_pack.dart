@@ -44,14 +44,16 @@ sealed class GitPackEntry {
   const GitPackEntry({
     required this.type,
     required this.objectSize,
+    this.offset,
   });
 
   final GitPackEntryType type;
   final int objectSize;
+  final int? offset;
 }
 
 final class GitPackObjectEntry extends GitPackEntry {
-  GitPackObjectEntry(this.object)
+  GitPackObjectEntry(this.object, {super.offset})
       : super(
           type: GitPackEntryType.fromObjectType(object.type),
           objectSize: object.size,
@@ -65,6 +67,7 @@ final class GitPackOffsetDeltaEntry extends GitPackEntry {
     required this.baseOffsetDistance,
     required List<int> deltaBytes,
     required super.objectSize,
+    super.offset,
   })  : deltaBytes = Uint8List.fromList(deltaBytes),
         super(
           type: GitPackEntryType.offsetDelta,
@@ -79,6 +82,7 @@ final class GitPackReferenceDeltaEntry extends GitPackEntry {
     required this.baseObjectId,
     required List<int> deltaBytes,
     required super.objectSize,
+    super.offset,
   })  : deltaBytes = Uint8List.fromList(deltaBytes),
         super(
           type: GitPackEntryType.referenceDelta,

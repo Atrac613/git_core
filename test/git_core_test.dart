@@ -269,6 +269,8 @@ void main() {
       expect(decoded.checksumAlgorithm, GitHashAlgorithm.sha1);
       expect(decoded.checksum, isNotNull);
       expect(decoded.entries, hasLength(2));
+      expect(decoded.entries.first.offset, 12);
+      expect(decoded.entries.last.offset, greaterThan(12));
       expect(
         (decoded.entries.first as GitPackObjectEntry).object.bytes,
         orderedEquals('hello'.codeUnits),
@@ -469,6 +471,86 @@ void main() {
           object.id(algorithm: GitHashAlgorithm.sha256),
         ),
         isNotNull,
+      );
+    });
+  });
+
+  group('GitPackResolver', () {
+    test('resolves offset deltas using decoded pack offsets', () async {
+      final baseObject = GitObject.blob('hello'.codeUnits);
+      final deltaBytes = const GitDeltaCodec().encode(
+        GitDelta(
+          baseSize: 5,
+          resultSize: 11,
+          instructions: [
+            const GitDeltaCopyInstruction(offset: 0, size: 5),
+            GitDeltaInsertInstruction(' world'.codeUnits),
+          ],
+        ),
+      );
+      final pack = GitPack(
+        entries: [
+          GitPackObjectEntry(baseObject, offset: 12),
+          GitPackOffsetDeltaEntry(
+            baseOffsetDistance: 8,
+            deltaBytes: deltaBytes,
+            objectSize: 11,
+            offset: 20,
+          ),
+        ],
+      );
+
+      final resolved = await const GitPackResolver().resolve(pack);
+
+      expect(resolved, hasLength(2));
+      expect(
+        resolved.last.object.bytes,
+        orderedEquals('hello world'.codeUnits),
+      );
+      expect(resolved.last.object.type, GitObjectType.blob);
+    });
+
+    test('resolves thin packs through an external base resolver', () async {
+      final baseObject = GitObject.blob('hello'.codeUnits);
+      final deltaBytes = const GitDeltaCodec().encode(
+        GitDelta(
+          baseSize: 5,
+          resultSize: 11,
+          instructions: [
+            const GitDeltaCopyInstruction(offset: 0, size: 5),
+            GitDeltaInsertInstruction(' world'.codeUnits),
+          ],
+        ),
+      );
+      final pack = GitPack(
+        entries: [
+          GitPackReferenceDeltaEntry(
+            baseObjectId: baseObject.id(),
+            deltaBytes: deltaBytes,
+            objectSize: 11,
+            offset: 12,
+          ),
+        ],
+      );
+
+      final resolved = await const GitPackResolver().resolve(
+        pack,
+        externalBaseResolver: (objectId) {
+          if (objectId == baseObject.id()) {
+            return baseObject;
+          }
+          return null;
+        },
+      );
+
+      expect(resolved, hasLength(1));
+      expect(
+        resolved.single.object.bytes,
+        orderedEquals('hello world'.codeUnits),
+      );
+      expect(
+        resolved.single.objectId,
+        GitObject.blob('hello world'.codeUnits).id(),
       );
     });
   });
