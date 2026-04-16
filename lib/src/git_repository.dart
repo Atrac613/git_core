@@ -9,6 +9,8 @@ import 'git_loose_object_codec.dart';
 import 'git_object.dart';
 import 'git_object_id.dart';
 import 'git_reference.dart';
+import 'git_tree.dart';
+import 'git_tree_codec.dart';
 
 final class GitRepository {
   GitRepository._({
@@ -46,6 +48,34 @@ final class GitRepository {
   String get referenceDirectoryPath => p.join(gitDirectoryPath, 'refs');
 
   String get indexFilePath => p.join(gitDirectoryPath, 'index');
+
+  String resolveWorkTreePath(String relativePath) {
+    if (bare) {
+      throw StateError('Bare repositories do not have a working tree.');
+    }
+
+    final normalized = p.normalize(relativePath.trim());
+    if (normalized.isEmpty || p.isAbsolute(normalized)) {
+      throw ArgumentError.value(
+        relativePath,
+        'relativePath',
+        'Working tree paths must be non-empty relative paths.',
+      );
+    }
+
+    final absolutePath = p.normalize(p.absolute(p.join(path, normalized)));
+    final repositoryRoot = p.normalize(p.absolute(path));
+    if (absolutePath != repositoryRoot &&
+        !p.isWithin(repositoryRoot, absolutePath)) {
+      throw ArgumentError.value(
+        relativePath,
+        'relativePath',
+        'Working tree paths must stay within the repository root.',
+      );
+    }
+
+    return absolutePath;
+  }
 
   String resolveLooseObjectPath(GitObjectId objectId) {
     final directoryName = objectId.hex.substring(0, 2);
@@ -166,6 +196,115 @@ final class GitRepository {
     await indexFile.writeAsBytes(codec.encode(index), flush: true);
   }
 
+  Future<GitIndexEntry> createIndexEntryFromWorkTreePath(
+    String relativePath, {
+    GitHashAlgorithm algorithm = GitHashAlgorithm.sha1,
+    int stage = 0,
+    bool assumeValid = false,
+    bool skipWorktree = false,
+    bool intentToAdd = false,
+  }) async {
+    final absolutePath = resolveWorkTreePath(relativePath);
+    final entityType = await FileSystemEntity.type(
+      absolutePath,
+      followLinks: false,
+    );
+    final stat = await FileStat.stat(absolutePath);
+
+    late final GitObject object;
+    late final int mode;
+    late final int fileSize;
+
+    switch (entityType) {
+      case FileSystemEntityType.file:
+        final fileBytes = await File(absolutePath).readAsBytes();
+        object = GitObject.blob(fileBytes);
+        mode = _fileModeFromStat(stat);
+        fileSize = stat.size;
+      case FileSystemEntityType.link:
+        final targetPath = await Link(absolutePath).target();
+        final targetBytes = targetPath.codeUnits;
+        object = GitObject.blob(targetBytes);
+        mode = GitIndexEntry.symbolicLinkMode;
+        fileSize = targetBytes.length;
+      default:
+        throw ArgumentError.value(
+          relativePath,
+          'relativePath',
+          'Working tree entries must point to regular files or symbolic links.',
+        );
+    }
+
+    final objectId = await writeLooseObject(object, algorithm: algorithm);
+    return GitIndexEntry(
+      ctimeSeconds: stat.changed.millisecondsSinceEpoch ~/ 1000,
+      ctimeNanoseconds: (stat.changed.microsecondsSinceEpoch % 1000000) * 1000,
+      mtimeSeconds: stat.modified.millisecondsSinceEpoch ~/ 1000,
+      mtimeNanoseconds: (stat.modified.microsecondsSinceEpoch % 1000000) * 1000,
+      device: stat.mode,
+      inode: 0,
+      mode: mode,
+      userId: 0,
+      groupId: 0,
+      fileSize: fileSize,
+      objectId: objectId,
+      path: p.posix.normalize(p.relative(absolutePath, from: path)),
+      assumeValid: assumeValid,
+      stage: stage,
+      skipWorktree: skipWorktree,
+      intentToAdd: intentToAdd,
+    );
+  }
+
+  Future<GitIndex> stageWorkTreePath(
+    String relativePath, {
+    GitIndex? index,
+    GitHashAlgorithm algorithm = GitHashAlgorithm.sha1,
+    bool assumeValid = false,
+    bool skipWorktree = false,
+    bool intentToAdd = false,
+  }) async {
+    final effectiveIndex = index ??
+        await readIndex() ??
+        GitIndex(
+          checksumAlgorithm: algorithm,
+        );
+    final entry = await createIndexEntryFromWorkTreePath(
+      relativePath,
+      algorithm: effectiveIndex.checksumAlgorithm,
+      assumeValid: assumeValid,
+      skipWorktree: skipWorktree,
+      intentToAdd: intentToAdd,
+    );
+    final updatedIndex = effectiveIndex.withEntry(entry);
+    await writeIndex(
+      updatedIndex,
+      codec: GitIndexCodec(checksumAlgorithm: updatedIndex.checksumAlgorithm),
+    );
+    return updatedIndex;
+  }
+
+  Future<GitObjectId> writeTreeFromIndex(
+    GitIndex index, {
+    GitTreeCodec? codec,
+  }) async {
+    if (index.entries.any((entry) => entry.stage != 0)) {
+      throw StateError(
+          'Cannot write a tree from an index with unmerged entries.');
+    }
+
+    final effectiveCodec = codec ??
+        GitTreeCodec(
+          algorithm: index.checksumAlgorithm,
+        );
+    return _writeTreeForPath(
+      '',
+      index.entries,
+      algorithm: index.checksumAlgorithm,
+      codec: effectiveCodec,
+    );
+  }
+
   String resolveReferencePath(String referenceName) {
     final normalized = referenceName.trim();
     if (normalized.isEmpty) {
@@ -269,5 +408,92 @@ final class GitRepository {
       throw ArgumentError.value(value, 'path', 'Path must not be empty.');
     }
     return p.normalize(trimmed);
+  }
+
+  Future<GitObjectId> _writeTreeForPath(
+    String directoryPath,
+    List<GitIndexEntry> entries, {
+    required GitHashAlgorithm algorithm,
+    required GitTreeCodec codec,
+  }) async {
+    final directEntries = <GitTreeEntry>[];
+    final childDirectories = <String, List<GitIndexEntry>>{};
+
+    for (final entry in entries) {
+      final relativePath = directoryPath.isEmpty
+          ? entry.path
+          : p.posix.relative(entry.path, from: directoryPath);
+      if (relativePath == '.' || relativePath.isEmpty) {
+        continue;
+      }
+
+      final parts = p.posix.split(relativePath);
+      if (parts.length == 1) {
+        directEntries.add(
+          GitTreeEntry.utf8(
+            mode: entry.treeMode,
+            name: parts.single,
+            objectId: entry.objectId,
+          ),
+        );
+        continue;
+      }
+
+      final childDirectoryPath = directoryPath.isEmpty
+          ? parts.first
+          : p.posix.join(directoryPath, parts.first);
+      childDirectories.putIfAbsent(childDirectoryPath, () => []).add(entry);
+    }
+
+    for (final childDirectoryPath in childDirectories.keys.toList()..sort()) {
+      final childTreeId = await _writeTreeForPath(
+        childDirectoryPath,
+        childDirectories[childDirectoryPath]!,
+        algorithm: algorithm,
+        codec: codec,
+      );
+      directEntries.add(
+        GitTreeEntry.utf8(
+          mode: '040000',
+          name: p.posix.basename(childDirectoryPath),
+          objectId: childTreeId,
+        ),
+      );
+    }
+
+    directEntries.sort(_compareTreeEntries);
+    final treeObject = GitObject.tree(codec.encode(directEntries));
+    return writeLooseObject(treeObject, algorithm: algorithm);
+  }
+
+  static int _fileModeFromStat(FileStat stat) {
+    const executableMask = 0x49;
+    if ((stat.mode & executableMask) != 0) {
+      return GitIndexEntry.executableFileMode;
+    }
+    return GitIndexEntry.regularFileMode;
+  }
+
+  static int _compareTreeEntries(GitTreeEntry left, GitTreeEntry right) {
+    final leftBytes = [
+      ...left.nameBytes,
+      if (left.mode == '040000') 0x2f,
+    ];
+    final rightBytes = [
+      ...right.nameBytes,
+      if (right.mode == '040000') 0x2f,
+    ];
+    final prefixLength = leftBytes.length < rightBytes.length
+        ? leftBytes.length
+        : rightBytes.length;
+
+    for (var index = 0; index < prefixLength; index++) {
+      final comparison = leftBytes[index] - rightBytes[index];
+      if (comparison != 0) {
+        return comparison;
+      }
+    }
+
+    return leftBytes.length - rightBytes.length;
   }
 }

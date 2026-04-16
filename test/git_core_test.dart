@@ -893,6 +893,82 @@ void main() {
       expect(await repository.readIndex(), isNull);
     });
 
+    test('creates an index entry from a working tree file', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello',
+      );
+
+      final entry = await repository.createIndexEntryFromWorkTreePath(
+        'README.md',
+      );
+
+      expect(entry.path, 'README.md');
+      expect(entry.mode, GitIndexEntry.regularFileMode);
+      expect(entry.fileSize, 5);
+      expect(entry.objectId.hex, 'b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0');
+      expect(
+        await File(repository.resolveLooseObjectPath(entry.objectId)).exists(),
+        isTrue,
+      );
+    });
+
+    test('stages a working tree file into the git index', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello',
+      );
+
+      final index = await repository.stageWorkTreePath('README.md');
+      final restored = await repository.readIndex();
+
+      expect(index.entryForPath('README.md'), isNotNull);
+      expect(restored, isNotNull);
+      expect(restored!.entryForPath('README.md')!.objectId,
+          index.entries.single.objectId);
+    });
+
+    test('writes a tree object from staged index entries', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello',
+      );
+      await Directory(p.join(fixture.workTree.path, 'lib')).create();
+      await File(p.join(fixture.workTree.path, 'lib', 'main.dart'))
+          .writeAsString('void main() {}\n');
+
+      await repository.stageWorkTreePath('README.md');
+      final index = await repository.stageWorkTreePath('lib/main.dart');
+      final rootTreeId = await repository.writeTreeFromIndex(index);
+
+      final rootTreeObject = await repository.readLooseObject(rootTreeId);
+      final rootEntries = const GitTreeCodec().decode(rootTreeObject!.bytes);
+
+      expect(rootEntries, hasLength(2));
+      expect(rootEntries.first.utf8Name, 'README.md');
+      expect(rootEntries.last.utf8Name, 'lib');
+      expect(rootEntries.last.mode, '040000');
+
+      final nestedTreeObject = await repository.readLooseObject(
+        rootEntries.last.objectId,
+      );
+      final nestedEntries =
+          const GitTreeCodec().decode(nestedTreeObject!.bytes);
+
+      expect(nestedEntries, hasLength(1));
+      expect(nestedEntries.single.utf8Name, 'main.dart');
+      expect(nestedEntries.single.mode, '100644');
+    });
+
     test('writes and reads a symbolic reference', () async {
       final fixture = await _createWorkTreeRepository();
       addTearDown(() => fixture.workTree.delete(recursive: true));
