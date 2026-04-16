@@ -16,6 +16,7 @@ export 'src/git_index_codec.dart';
 export 'src/git_ls_files.dart';
 export 'src/git_log.dart';
 export 'src/git_loose_object_codec.dart';
+export 'src/git_merge.dart';
 export 'src/git_object.dart';
 export 'src/git_object_id.dart';
 export 'src/git_object_type.dart';

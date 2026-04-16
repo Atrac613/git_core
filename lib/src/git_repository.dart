@@ -19,6 +19,7 @@ import 'git_ignore.dart';
 import 'git_ls_files.dart';
 import 'git_log.dart';
 import 'git_loose_object_codec.dart';
+import 'git_merge.dart';
 import 'git_object.dart';
 import 'git_object_id.dart';
 import 'git_object_type.dart';
@@ -2138,6 +2139,237 @@ final class GitRepository {
     }
 
     return bestCandidate;
+  }
+
+  Future<GitMergeResult> merge(
+    String revision, {
+    String referenceName = 'HEAD',
+    GitCommitSignature? author,
+    GitCommitSignature? committer,
+    String? message,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitTreeCodec? treeCodec,
+  }) async {
+    if (bare) {
+      throw StateError('Bare repositories do not have a working tree.');
+    }
+
+    final incomingObjectId = await revParse(
+      revision,
+      commitCodec: commitCodec,
+    );
+    if (incomingObjectId == null) {
+      throw StateError('Could not resolve merge target: $revision.');
+    }
+
+    final writableReferenceName =
+        await _resolveWritableReferenceName(referenceName);
+    final currentObjectId = await resolveReferenceObjectId(referenceName);
+    final incomingEntries = await _readCommitTreeEntries(
+      incomingObjectId,
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+
+    if (currentObjectId == null) {
+      final currentIndex = GitIndex(
+        checksumAlgorithm: incomingObjectId.algorithm,
+      );
+      await _ensureCheckoutSafe(
+        targetPaths: incomingEntries.keys.toSet(),
+        currentIndex: currentIndex,
+        commitCodec: commitCodec,
+        treeCodec: treeCodec,
+      );
+      await _writeCheckoutTreeEntries(
+        incomingEntries,
+        currentIndex: currentIndex,
+      );
+      await _writeIndexForTreeEntries(
+        incomingEntries,
+        algorithm: incomingObjectId.algorithm,
+        currentIndex: currentIndex,
+      );
+      await writeReference(
+        GitReference.direct(writableReferenceName, incomingObjectId),
+      );
+      return GitMergeResult(
+        status: GitMergeStatus.fastForward,
+        referenceName: writableReferenceName,
+        incomingObjectId: incomingObjectId,
+        resultObjectId: incomingObjectId,
+      );
+    }
+
+    if (currentObjectId == incomingObjectId) {
+      return GitMergeResult(
+        status: GitMergeStatus.alreadyUpToDate,
+        referenceName: writableReferenceName,
+        currentObjectId: currentObjectId,
+        incomingObjectId: incomingObjectId,
+        resultObjectId: currentObjectId,
+      );
+    }
+
+    final commitCache = <GitObjectId, GitCommit>{};
+    final currentIsAncestor = await _isCommitAncestorOf(
+      currentObjectId,
+      incomingObjectId,
+      codec: commitCodec,
+      cache: commitCache,
+    );
+    if (currentIsAncestor) {
+      final currentEntries = await _readCommitTreeEntries(
+        currentObjectId,
+        commitCodec: commitCodec,
+        treeCodec: treeCodec,
+      );
+      final currentIndex = await _readOrBuildIndexForTreeEntries(
+        currentEntries,
+        algorithm: currentObjectId.algorithm,
+      );
+      await _ensureCheckoutSafe(
+        targetPaths: incomingEntries.keys.toSet(),
+        currentIndex: currentIndex,
+        commitCodec: commitCodec,
+        treeCodec: treeCodec,
+      );
+      await _writeCheckoutTreeEntries(
+        incomingEntries,
+        currentIndex: currentIndex,
+      );
+      await _writeIndexForTreeEntries(
+        incomingEntries,
+        algorithm: incomingObjectId.algorithm,
+        currentIndex: currentIndex,
+      );
+      await writeReference(
+        GitReference.direct(writableReferenceName, incomingObjectId),
+      );
+      return GitMergeResult(
+        status: GitMergeStatus.fastForward,
+        referenceName: writableReferenceName,
+        currentObjectId: currentObjectId,
+        incomingObjectId: incomingObjectId,
+        resultObjectId: incomingObjectId,
+      );
+    }
+
+    final incomingIsAncestor = await _isCommitAncestorOf(
+      incomingObjectId,
+      currentObjectId,
+      codec: commitCodec,
+      cache: commitCache,
+    );
+    if (incomingIsAncestor) {
+      return GitMergeResult(
+        status: GitMergeStatus.alreadyUpToDate,
+        referenceName: writableReferenceName,
+        currentObjectId: currentObjectId,
+        incomingObjectId: incomingObjectId,
+        resultObjectId: currentObjectId,
+      );
+    }
+
+    final baseObjectId = await mergeBase(
+      currentObjectId.hex,
+      incomingObjectId.hex,
+      commitCodec: commitCodec,
+    );
+    if (baseObjectId == null) {
+      throw StateError(
+        'Merging unrelated histories is not yet supported.',
+      );
+    }
+
+    final baseEntries = await _readCommitTreeEntries(
+      baseObjectId,
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+    final currentEntries = await _readCommitTreeEntries(
+      currentObjectId,
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+    final currentIndex = await _readOrBuildIndexForTreeEntries(
+      currentEntries,
+      algorithm: currentObjectId.algorithm,
+    );
+    final mergePlan = await _mergeTreeSnapshotEntries(
+      baseEntries: baseEntries,
+      currentEntries: currentEntries,
+      incomingEntries: incomingEntries,
+      algorithm: currentObjectId.algorithm,
+    );
+
+    await _ensureCheckoutSafe(
+      targetPaths: mergePlan.entries.keys.toSet(),
+      currentIndex: currentIndex,
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+
+    if (mergePlan.files.any((file) => !file.merged)) {
+      return GitMergeResult(
+        status: GitMergeStatus.conflict,
+        referenceName: writableReferenceName,
+        currentObjectId: currentObjectId,
+        incomingObjectId: incomingObjectId,
+        baseObjectId: baseObjectId,
+        resultObjectId: currentObjectId,
+        files: mergePlan.files,
+      );
+    }
+
+    if (author == null) {
+      throw StateError(
+        'Merge commits require an author signature.',
+      );
+    }
+
+    final mergedIndex = await _buildIndexForTreeEntries(
+      mergePlan.entries,
+      algorithm: currentObjectId.algorithm,
+      currentIndex: currentIndex,
+    );
+    final treeId = await writeTreeFromIndex(
+      mergedIndex,
+      codec: treeCodec,
+    );
+    final mergeCommitId = await writeCommitFromTree(
+      treeId,
+      author: author,
+      committer: committer,
+      message: message ?? 'Merge ${revision.trim()}\n',
+      parents: [
+        currentObjectId,
+        incomingObjectId,
+      ],
+      codec: commitCodec,
+    );
+
+    await _writeCheckoutTreeEntries(
+      mergePlan.entries,
+      currentIndex: currentIndex,
+    );
+    await writeIndex(
+      mergedIndex,
+      codec: GitIndexCodec(checksumAlgorithm: mergedIndex.checksumAlgorithm),
+    );
+    await writeReference(
+      GitReference.direct(writableReferenceName, mergeCommitId),
+    );
+
+    return GitMergeResult(
+      status: GitMergeStatus.merged,
+      referenceName: writableReferenceName,
+      currentObjectId: currentObjectId,
+      incomingObjectId: incomingObjectId,
+      baseObjectId: baseObjectId,
+      resultObjectId: mergeCommitId,
+      files: mergePlan.files,
+    );
   }
 
   String resolveReferencePath(String referenceName) {
@@ -4315,6 +4547,216 @@ final class GitRepository {
             mode: entry.treeMode,
           ),
     };
+  }
+
+  Future<GitIndex> _readOrBuildIndexForTreeEntries(
+    Map<String, _GitTreeSnapshotEntry> treeEntries, {
+    required GitHashAlgorithm algorithm,
+  }) async {
+    final existingIndex = await readIndex();
+    if (existingIndex != null) {
+      return existingIndex;
+    }
+    return _buildIndexForTreeEntries(
+      treeEntries,
+      algorithm: algorithm,
+      currentIndex: GitIndex(checksumAlgorithm: algorithm),
+    );
+  }
+
+  Future<
+      ({
+        Map<String, _GitTreeSnapshotEntry> entries,
+        List<GitMergeFileResult> files
+      })> _mergeTreeSnapshotEntries({
+    required Map<String, _GitTreeSnapshotEntry> baseEntries,
+    required Map<String, _GitTreeSnapshotEntry> currentEntries,
+    required Map<String, _GitTreeSnapshotEntry> incomingEntries,
+    required GitHashAlgorithm algorithm,
+  }) async {
+    final mergedEntries = <String, _GitTreeSnapshotEntry>{};
+    final fileResults = <GitMergeFileResult>[];
+    final allPaths = <String>{
+      ...baseEntries.keys,
+      ...currentEntries.keys,
+      ...incomingEntries.keys,
+    }.toList()
+      ..sort();
+
+    for (final path in allPaths) {
+      final baseEntry = baseEntries[path];
+      final currentEntry = currentEntries[path];
+      final incomingEntry = incomingEntries[path];
+
+      if (_treeSnapshotEntriesEqual(currentEntry, incomingEntry)) {
+        if (currentEntry != null) {
+          mergedEntries[path] = currentEntry;
+        }
+        continue;
+      }
+      if (_treeSnapshotEntriesEqual(baseEntry, currentEntry)) {
+        if (incomingEntry != null) {
+          mergedEntries[path] = incomingEntry;
+        }
+        continue;
+      }
+      if (_treeSnapshotEntriesEqual(baseEntry, incomingEntry)) {
+        if (currentEntry != null) {
+          mergedEntries[path] = currentEntry;
+        }
+        continue;
+      }
+
+      final mergedPath = await _mergeTreeSnapshotPath(
+        path,
+        baseEntry: baseEntry,
+        currentEntry: currentEntry,
+        incomingEntry: incomingEntry,
+        algorithm: algorithm,
+      );
+      if (mergedPath.entry case final entry?) {
+        mergedEntries[path] = entry;
+      }
+      if (mergedPath.fileResult case final fileResult?) {
+        fileResults.add(fileResult);
+      }
+    }
+
+    fileResults.sort((left, right) => left.path.compareTo(right.path));
+    return (
+      entries: mergedEntries,
+      files: fileResults,
+    );
+  }
+
+  Future<({_GitTreeSnapshotEntry? entry, GitMergeFileResult? fileResult})>
+      _mergeTreeSnapshotPath(
+    String path, {
+    required _GitTreeSnapshotEntry? baseEntry,
+    required _GitTreeSnapshotEntry? currentEntry,
+    required _GitTreeSnapshotEntry? incomingEntry,
+    required GitHashAlgorithm algorithm,
+  }) async {
+    if (baseEntry == null) {
+      return (
+        entry: null,
+        fileResult: GitMergeFileResult(
+          path: path,
+          status: GitMergeFileStatus.conflict,
+          message: 'Both sides added the path differently.',
+        ),
+      );
+    }
+    if (currentEntry == null || incomingEntry == null) {
+      return (
+        entry: null,
+        fileResult: GitMergeFileResult(
+          path: path,
+          status: GitMergeFileStatus.conflict,
+          message: 'Merge detected a delete/modify conflict for this path.',
+        ),
+      );
+    }
+    if (currentEntry.mode != incomingEntry.mode ||
+        currentEntry.mode != baseEntry.mode) {
+      return (
+        entry: null,
+        fileResult: GitMergeFileResult(
+          path: path,
+          status: GitMergeFileStatus.unsupported,
+          message:
+              'Merge currently requires matching file modes when both sides '
+              'change the same path.',
+        ),
+      );
+    }
+    if (!_isMergeTextMode(currentEntry.mode)) {
+      return (
+        entry: null,
+        fileResult: GitMergeFileResult(
+          path: path,
+          status: GitMergeFileStatus.unsupported,
+          message:
+              'Merge currently supports UTF-8 text files only when both sides '
+              'change the same path.',
+        ),
+      );
+    }
+
+    final baseText = await _readTreeSnapshotEntryText(baseEntry);
+    final currentText = await _readTreeSnapshotEntryText(currentEntry);
+    final incomingText = await _readTreeSnapshotEntryText(incomingEntry);
+    if (baseText == null || currentText == null || incomingText == null) {
+      return (
+        entry: null,
+        fileResult: GitMergeFileResult(
+          path: path,
+          status: GitMergeFileStatus.unsupported,
+          message:
+              'Merge currently supports UTF-8 text files only when both sides '
+              'change the same path.',
+        ),
+      );
+    }
+
+    final mergeResult = _threeWayMergeTexts(
+      baseText: baseText,
+      currentText: currentText,
+      incomingText: incomingText,
+    );
+    if (mergeResult.conflicts.isNotEmpty) {
+      return (
+        entry: null,
+        fileResult: GitMergeFileResult(
+          path: path,
+          status: GitMergeFileStatus.conflict,
+          message: '3-way merge detected overlapping changes in this file.',
+          conflicts: mergeResult.conflicts,
+        ),
+      );
+    }
+
+    final mergedEntry = mergeResult.mergedText == currentText
+        ? currentEntry
+        : mergeResult.mergedText == incomingText
+            ? incomingEntry
+            : _GitTreeSnapshotEntry(
+                objectId: await writeLooseObject(
+                  GitObject.blob(utf8.encode(mergeResult.mergedText)),
+                  algorithm: algorithm,
+                ),
+                mode: currentEntry.mode,
+              );
+    return (
+      entry: mergedEntry,
+      fileResult: GitMergeFileResult(
+        path: path,
+        status: GitMergeFileStatus.merged,
+        mergedText: mergeResult.mergedText,
+      ),
+    );
+  }
+
+  static bool _treeSnapshotEntriesEqual(
+    _GitTreeSnapshotEntry? left,
+    _GitTreeSnapshotEntry? right,
+  ) {
+    if (left == null || right == null) {
+      return left == right;
+    }
+    return left.mode == right.mode && left.objectId == right.objectId;
+  }
+
+  static bool _isMergeTextMode(String mode) {
+    return mode == '100644' || mode == '100755';
+  }
+
+  Future<String?> _readTreeSnapshotEntryText(
+    _GitTreeSnapshotEntry entry,
+  ) async {
+    return _decodeApplyText(
+      await _readBlobObjectBytes(entry.objectId),
+    );
   }
 
   Future<void> _ensureCheckoutSafe({

@@ -27,8 +27,8 @@ parsing/encoding through `GitDiffCodec` plus focused `branch(...)`,
 `restore(...)` history editing helpers plus linked `worktree(...)` planning
 with dry-run operation results plus remote configuration and remote-tracking ref
 helpers, plus filesystem-remote `fetch(...)` / `push(...)` / fast-forward
-`pull(...)` plumbing plus basic filesystem `clone(...)`, rather than shelling
-out to the Git CLI.
+`pull(...)` plumbing plus basic filesystem `clone(...)` and text-oriented
+`merge(...)`, rather than shelling out to the Git CLI.
 
 ## Initial API
 
@@ -113,7 +113,7 @@ print(head.name);
   Implement the remote plumbing needed for `fetch(...)`, `push(...)`, and
   `pull(...)`, including remote refs, pack negotiation, fetch/upload flows, and
   safe local integration points.
-- [ ] Integration commands
+- [x] Integration commands
   Add `merge(...)` and `clone(...)` once remote transport and local commit/index
   plumbing are stable enough to support them cleanly.
 - [ ] Follow-up ergonomics

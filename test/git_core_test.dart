@@ -3299,6 +3299,173 @@ void main() {
       );
     });
 
+    test('reports already-up-to-date merges without changing HEAD', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'base\n',
+      );
+      await repository.add(['README.md']);
+      final commitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'Base commit\n',
+      );
+      await repository.branch('feature');
+
+      final result = await repository.merge('feature');
+
+      expect(result.status, GitMergeStatus.alreadyUpToDate);
+      expect(result.currentObjectId, commitId);
+      expect(result.resultObjectId, commitId);
+      expect(await repository.resolveReferenceObjectId('refs/heads/main'),
+          commitId);
+    });
+
+    test('fast-forwards a branch merge and refreshes the work tree', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('base\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Base commit\n',
+      );
+
+      await repository.checkout(
+        'feature',
+        create: true,
+        force: true,
+      );
+      await readme.writeAsString('feature\n');
+      await repository.add(['README.md']);
+      final featureCommitId = await repository.commit(
+        author: _signature(1700000100),
+        message: 'Feature commit\n',
+      );
+      await repository.checkout('main', force: true);
+
+      final result = await repository.merge('feature');
+
+      expect(result.status, GitMergeStatus.fastForward);
+      expect(result.resultObjectId, featureCommitId);
+      expect(await repository.resolveReferenceObjectId('refs/heads/main'),
+          featureCommitId);
+      expect(await readme.readAsString(), 'feature\n');
+    });
+
+    test('creates a merge commit for clean non-overlapping text changes',
+        () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('one\ntwo\nthree\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Base commit\n',
+      );
+
+      await repository.checkout(
+        'feature',
+        create: true,
+        force: true,
+      );
+      await readme.writeAsString('one\ntwo\nthree incoming\n');
+      await repository.add(['README.md']);
+      final featureCommitId = await repository.commit(
+        author: _signature(1700000100),
+        message: 'Feature commit\n',
+      );
+
+      await repository.checkout('main', force: true);
+      await readme.writeAsString('one ours\ntwo\nthree\n');
+      await repository.add(['README.md']);
+      final mainCommitId = await repository.commit(
+        author: _signature(1700000200),
+        message: 'Main commit\n',
+      );
+
+      final result = await repository.merge(
+        'feature',
+        author: _signature(1700000300),
+        message: 'Merge feature\n',
+      );
+      final mergeObject = await repository.show(result.resultObjectId!.hex);
+      final mergeCommit = const GitCommitCodec().decode(mergeObject!.bytes);
+
+      expect(result.status, GitMergeStatus.merged);
+      expect(result.files, hasLength(1));
+      expect(result.files.single.status, GitMergeFileStatus.merged);
+      expect(await readme.readAsString(), 'one ours\ntwo\nthree incoming\n');
+      expect(mergeCommit.parents, [mainCommitId, featureCommitId]);
+      expect(mergeCommit.message, 'Merge feature\n');
+      expect(await repository.resolveReferenceObjectId('refs/heads/main'),
+          result.resultObjectId);
+    });
+
+    test('returns structured conflicts for overlapping merges', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('one\ntwo\nthree\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Base commit\n',
+      );
+
+      await repository.checkout(
+        'feature',
+        create: true,
+        force: true,
+      );
+      await readme.writeAsString('one\ntwo incoming\nthree\n');
+      await repository.add(['README.md']);
+      final featureCommitId = await repository.commit(
+        author: _signature(1700000100),
+        message: 'Feature commit\n',
+      );
+
+      await repository.checkout('main', force: true);
+      await readme.writeAsString('one\ntwo ours\nthree\n');
+      await repository.add(['README.md']);
+      final mainCommitId = await repository.commit(
+        author: _signature(1700000200),
+        message: 'Main commit\n',
+      );
+
+      final result = await repository.merge('feature');
+
+      expect(result.status, GitMergeStatus.conflict);
+      expect(result.resultObjectId, mainCommitId);
+      expect(result.hasConflicts, isTrue);
+      expect(result.files, hasLength(1));
+      expect(result.files.single.path, 'README.md');
+      expect(result.files.single.status, GitMergeFileStatus.conflict);
+      expect(result.files.single.conflicts, hasLength(1));
+      expect(result.files.single.conflicts.single.startLine, 2);
+      expect(result.files.single.conflicts.single.baseText, 'two\n');
+      expect(result.files.single.conflicts.single.currentText, 'two ours\n');
+      expect(
+        result.files.single.conflicts.single.incomingText,
+        'two incoming\n',
+      );
+      expect(await repository.resolveReferenceObjectId('refs/heads/main'),
+          mainCommitId);
+      expect(await repository.resolveReferenceObjectId('refs/heads/feature'),
+          featureCommitId);
+      expect(await readme.readAsString(), 'one\ntwo ours\nthree\n');
+    });
+
     test('creates a linked worktree with a new branch', () async {
       final rootDirectory = await Directory.systemTemp.createTemp(
         'git_core_worktree_add_',
