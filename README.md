@@ -136,7 +136,7 @@ print(head.name);
   Expand `push(...)` / `fetch(...)` refspec handling with wildcard and delete
   flows, then grow beyond filesystem remotes with transport abstraction that
   can support HTTP and SSH later.
-- [ ] Stash and recovery workflows
+- [x] Stash and recovery workflows
   Build on `stash(...)` / `stashApply(...)` with list/drop/pop style helpers,
   better recovery flows, and deeper reflog-oriented ergonomics.
 - [ ] Ref and revision ergonomics

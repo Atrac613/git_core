@@ -2093,6 +2093,122 @@ final class GitRepository {
     );
   }
 
+  Future<List<GitStashEntry>> stashList({
+    bool newestFirst = true,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitReflogCodec reflogCodec = const GitReflogCodec(),
+  }) async {
+    final stack = await _readStashStack(
+      commitCodec: commitCodec,
+      reflogCodec: reflogCodec,
+    );
+    final ordered = newestFirst ? stack : stack.reversed.toList();
+    return [
+      for (final entry in ordered)
+        GitStashEntry(
+          revision: entry.revision,
+          referenceName: entry.referenceName,
+          stashObjectId: entry.stashObjectId,
+          baseObjectId: entry.baseObjectId,
+          indexObjectId: entry.indexObjectId,
+          untrackedObjectId: entry.untrackedObjectId,
+          actor: entry.actor,
+          message: entry.message,
+          reflogMessage: entry.reflogMessage,
+        ),
+    ];
+  }
+
+  Future<GitStashDropResult> stashDrop({
+    String revision = 'stash@{0}',
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitReflogCodec reflogCodec = const GitReflogCodec(),
+  }) async {
+    final stack = await _readStashStack(
+      commitCodec: commitCodec,
+      reflogCodec: reflogCodec,
+    );
+    final selection = _selectStashStackEntry(
+      stack,
+      revision,
+    );
+    final remaining = <_GitStashStackEntry>[
+      for (final entry in stack)
+        if (entry.revision != selection.revision) entry,
+    ];
+
+    if (remaining.isEmpty) {
+      await deleteReference('refs/stash');
+      await _writeReflogEntries(
+        'refs/stash',
+        const <GitReflogEntry>[],
+        codec: reflogCodec,
+      );
+    } else {
+      await writeReference(
+        GitReference.direct('refs/stash', remaining.first.stashObjectId),
+      );
+      await _rewriteStashReflog(
+        remaining,
+        codec: reflogCodec,
+      );
+    }
+
+    return GitStashDropResult(
+      referenceName: selection.referenceName,
+      revision: selection.revision,
+      stashObjectId: selection.stashObjectId,
+      newTopObjectId: remaining.isEmpty ? null : remaining.first.stashObjectId,
+      remainingCount: remaining.length,
+    );
+  }
+
+  Future<GitStashPopResult> stashPop({
+    String revision = 'stash',
+    bool reinstateIndex = false,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitTreeCodec? treeCodec,
+    GitReflogCodec reflogCodec = const GitReflogCodec(),
+  }) async {
+    final selection = _selectStashStackEntry(
+      await _readStashStack(
+        commitCodec: commitCodec,
+        reflogCodec: reflogCodec,
+      ),
+      revision,
+    );
+    final applyResult = await stashApply(
+      revision: selection.revision,
+      reinstateIndex: reinstateIndex,
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+
+    late final GitStashPopStatus status;
+    GitStashDropResult? dropResult;
+    if (applyResult.status == GitStashApplyStatus.applied) {
+      status = GitStashPopStatus.applied;
+      dropResult = await stashDrop(
+        revision: selection.revision,
+        commitCodec: commitCodec,
+        reflogCodec: reflogCodec,
+      );
+    } else if (applyResult.status == GitStashApplyStatus.conflict) {
+      status = GitStashPopStatus.conflict;
+    } else {
+      status = GitStashPopStatus.unsupported;
+    }
+
+    return GitStashPopResult(
+      status: status,
+      referenceName: selection.referenceName,
+      revision: selection.revision,
+      stashObjectId: selection.stashObjectId,
+      applyResult: applyResult,
+      dropResult: dropResult,
+    );
+  }
+
   Future<GitStashApplyResult> stashApply({
     String revision = 'stash',
     bool reinstateIndex = false,
@@ -2103,12 +2219,17 @@ final class GitRepository {
       throw StateError('Bare repositories do not have a working tree.');
     }
 
-    final normalizedRevision =
-        revision.trim() == 'stash' ? 'refs/stash' : revision;
-    final stashObjectId = await revParse(
-      normalizedRevision,
+    final stashSelection = await _tryResolveStashSelection(
+      revision,
       commitCodec: commitCodec,
     );
+    final normalizedRevision =
+        revision.trim() == 'stash' ? 'refs/stash' : revision.trim();
+    final stashObjectId = stashSelection?.stashObjectId ??
+        await revParse(
+          normalizedRevision,
+          commitCodec: commitCodec,
+        );
     if (stashObjectId == null) {
       throw StateError('Could not resolve stash revision: $revision.');
     }
@@ -2119,7 +2240,7 @@ final class GitRepository {
     );
     if (stashCommit.parents.length < 2) {
       throw StateError(
-        'stashApply(...) requires a stash commit created by stash(...).',
+        'stashApply(...) requires a stash-style commit with index state.',
       );
     }
 
@@ -2157,7 +2278,7 @@ final class GitRepository {
     if (conflictingPaths.isNotEmpty) {
       return GitStashApplyResult(
         status: GitStashApplyStatus.conflict,
-        referenceName: 'refs/stash',
+        referenceName: stashSelection?.referenceName ?? 'refs/stash',
         stashObjectId: stashObjectId,
         baseObjectId: baseObjectId,
         indexObjectId: indexObjectId,
@@ -2178,7 +2299,7 @@ final class GitRepository {
         status: applyResult.hasUnsupported
             ? GitStashApplyStatus.unsupported
             : GitStashApplyStatus.conflict,
-        referenceName: 'refs/stash',
+        referenceName: stashSelection?.referenceName ?? 'refs/stash',
         stashObjectId: stashObjectId,
         baseObjectId: baseObjectId,
         indexObjectId: indexObjectId,
@@ -2229,7 +2350,7 @@ final class GitRepository {
 
     return GitStashApplyResult(
       status: GitStashApplyStatus.applied,
-      referenceName: 'refs/stash',
+      referenceName: stashSelection?.referenceName ?? 'refs/stash',
       stashObjectId: stashObjectId,
       baseObjectId: baseObjectId,
       indexObjectId: indexObjectId,
@@ -2996,6 +3117,139 @@ final class GitRepository {
       mode: FileMode.writeOnlyAppend,
       flush: true,
     );
+  }
+
+  Future<void> _writeReflogEntries(
+    String referenceName,
+    List<GitReflogEntry> entries, {
+    GitReflogCodec codec = const GitReflogCodec(),
+  }) async {
+    final normalized = _normalizeReflogReferenceName(referenceName);
+    if (!_shouldWriteReflogForReference(normalized)) {
+      return;
+    }
+
+    final reflogFile = File(resolveReflogPath(normalized));
+    if (entries.isEmpty) {
+      if (await reflogFile.exists()) {
+        await reflogFile.delete();
+      }
+      return;
+    }
+
+    await reflogFile.parent.create(recursive: true);
+    await reflogFile.writeAsString(
+      codec.encode(entries),
+      flush: true,
+    );
+  }
+
+  Future<void> _rewriteStashReflog(
+    List<_GitStashStackEntry> stack, {
+    GitReflogCodec codec = const GitReflogCodec(),
+  }) async {
+    final reflogEntries = <GitReflogEntry>[];
+    GitObjectId? previousObjectId;
+    for (final entry in stack.reversed) {
+      reflogEntries.add(
+        GitReflogEntry(
+          previousObjectId: previousObjectId,
+          newObjectId: entry.stashObjectId,
+          actor: entry.actor,
+          message: entry.reflogMessage,
+        ),
+      );
+      previousObjectId = entry.stashObjectId;
+    }
+    await _writeReflogEntries(
+      'refs/stash',
+      reflogEntries,
+      codec: codec,
+    );
+  }
+
+  Future<List<_GitStashStackEntry>> _readStashStack({
+    required GitCommitCodec commitCodec,
+    GitReflogCodec reflogCodec = const GitReflogCodec(),
+  }) async {
+    final reflogEntries = await reflog(
+      referenceName: 'refs/stash',
+      newestFirst: true,
+      codec: reflogCodec,
+    );
+    final stack = <_GitStashStackEntry>[];
+
+    for (var index = 0; index < reflogEntries.length; index++) {
+      final reflogEntry = reflogEntries[index];
+      final stashObjectId = reflogEntry.newObjectId;
+      if (stashObjectId == null) {
+        continue;
+      }
+
+      final stashCommit = await _readCommit(
+        stashObjectId,
+        codec: commitCodec,
+      );
+      if (stashCommit.parents.length < 2) {
+        throw StateError(
+          'refs/stash contains a non-stash commit: $stashObjectId.',
+        );
+      }
+
+      stack.add(
+        _GitStashStackEntry(
+          revision: 'stash@{$index}',
+          referenceName: 'refs/stash',
+          stashObjectId: stashObjectId,
+          baseObjectId: stashCommit.parents.first,
+          indexObjectId: stashCommit.parents[1],
+          untrackedObjectId:
+              stashCommit.parents.length > 2 ? stashCommit.parents[2] : null,
+          actor: reflogEntry.actor,
+          message: stashCommit.message,
+          reflogMessage: reflogEntry.message,
+        ),
+      );
+    }
+
+    return stack;
+  }
+
+  Future<_GitStashStackEntry?> _tryResolveStashSelection(
+    String revision, {
+    required GitCommitCodec commitCodec,
+    GitReflogCodec reflogCodec = const GitReflogCodec(),
+  }) async {
+    final match =
+        RegExp(r'^(?:refs/)?stash(?:@\{(\d+)\})?$').firstMatch(revision.trim());
+    if (match == null) {
+      return null;
+    }
+
+    return _selectStashStackEntry(
+      await _readStashStack(
+        commitCodec: commitCodec,
+        reflogCodec: reflogCodec,
+      ),
+      revision,
+    );
+  }
+
+  static _GitStashStackEntry _selectStashStackEntry(
+    List<_GitStashStackEntry> stack,
+    String revision,
+  ) {
+    final match =
+        RegExp(r'^(?:refs/)?stash(?:@\{(\d+)\})?$').firstMatch(revision.trim());
+    if (match == null) {
+      throw StateError('Could not resolve stash revision: $revision.');
+    }
+
+    final index = int.parse(match.group(1) ?? '0');
+    if (index < 0 || index >= stack.length) {
+      throw StateError('Could not resolve stash revision: $revision.');
+    }
+    return stack[index];
   }
 
   GitCommitSignature _resolveReflogActor(GitCommitSignature? actor) {
@@ -6981,6 +7235,30 @@ final class _GitConfigSection {
       bodyLines: bodyLines ?? this.bodyLines,
     );
   }
+}
+
+final class _GitStashStackEntry {
+  const _GitStashStackEntry({
+    required this.revision,
+    required this.referenceName,
+    required this.stashObjectId,
+    required this.baseObjectId,
+    required this.indexObjectId,
+    required this.actor,
+    required this.message,
+    required this.reflogMessage,
+    this.untrackedObjectId,
+  });
+
+  final String revision;
+  final String referenceName;
+  final GitObjectId stashObjectId;
+  final GitObjectId baseObjectId;
+  final GitObjectId indexObjectId;
+  final GitObjectId? untrackedObjectId;
+  final GitCommitSignature actor;
+  final String message;
+  final String reflogMessage;
 }
 
 final class _GitRemoteTransport {

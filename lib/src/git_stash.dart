@@ -1,5 +1,32 @@
 import 'git_apply.dart';
+import 'git_commit.dart';
 import 'git_object_id.dart';
+
+final class GitStashEntry {
+  const GitStashEntry({
+    required this.revision,
+    required this.referenceName,
+    required this.stashObjectId,
+    required this.baseObjectId,
+    required this.indexObjectId,
+    required this.actor,
+    required this.message,
+    required this.reflogMessage,
+    this.untrackedObjectId,
+  });
+
+  final String revision;
+  final String referenceName;
+  final GitObjectId stashObjectId;
+  final GitObjectId baseObjectId;
+  final GitObjectId indexObjectId;
+  final GitObjectId? untrackedObjectId;
+  final GitCommitSignature actor;
+  final String message;
+  final String reflogMessage;
+
+  bool get hasUntracked => untrackedObjectId != null;
+}
 
 final class GitStashResult {
   const GitStashResult({
@@ -29,6 +56,22 @@ final class GitStashResult {
   final bool created;
 
   bool get hasUntracked => untrackedObjectId != null;
+}
+
+final class GitStashDropResult {
+  const GitStashDropResult({
+    required this.referenceName,
+    required this.revision,
+    required this.stashObjectId,
+    required this.remainingCount,
+    this.newTopObjectId,
+  });
+
+  final String referenceName;
+  final String revision;
+  final GitObjectId stashObjectId;
+  final GitObjectId? newTopObjectId;
+  final int remainingCount;
 }
 
 enum GitStashApplyStatus {
@@ -63,4 +106,31 @@ final class GitStashApplyResult {
   final bool indexRestored;
 
   bool get applied => status == GitStashApplyStatus.applied;
+}
+
+enum GitStashPopStatus {
+  applied,
+  conflict,
+  unsupported,
+}
+
+final class GitStashPopResult {
+  const GitStashPopResult({
+    required this.status,
+    required this.referenceName,
+    required this.revision,
+    required this.stashObjectId,
+    required this.applyResult,
+    this.dropResult,
+  });
+
+  final GitStashPopStatus status;
+  final String referenceName;
+  final String revision;
+  final GitObjectId stashObjectId;
+  final GitStashApplyResult applyResult;
+  final GitStashDropResult? dropResult;
+
+  bool get applied => status == GitStashPopStatus.applied;
+  bool get dropped => dropResult != null;
 }

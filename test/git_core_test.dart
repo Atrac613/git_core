@@ -2914,6 +2914,111 @@ void main() {
       );
     });
 
+    test('lists stash entries, applies selectors, and drops older entries',
+        () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      final notes = File(p.join(fixture.workTree.path, 'notes.txt'));
+      await readme.writeAsString('base\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await notes.writeAsString('first stash\n');
+      await repository.stash(
+        message: 'first stash',
+        includeUntracked: true,
+        author: _signature(1700000100),
+      );
+
+      await readme.writeAsString('second stash\n');
+      await repository.stash(
+        message: 'second stash',
+        author: _signature(1700000200),
+      );
+
+      final entries = await repository.stashList();
+      final applyOlderResult = await repository.stashApply(
+        revision: 'stash@{1}',
+      );
+      final dropped = await repository.stashDrop(
+        revision: 'stash@{1}',
+      );
+      final remainingEntries = await repository.stashList();
+
+      expect(entries, hasLength(2));
+      expect(entries[0].revision, 'stash@{0}');
+      expect(entries[0].message, 'WIP on main: second stash');
+      expect(entries[1].revision, 'stash@{1}');
+      expect(entries[1].message, 'WIP on main: first stash');
+      expect(applyOlderResult.applied, isTrue);
+      expect(await notes.readAsString(), 'first stash\n');
+      expect(dropped.revision, 'stash@{1}');
+      expect(dropped.remainingCount, 1);
+      expect(remainingEntries, hasLength(1));
+      expect(remainingEntries.single.revision, 'stash@{0}');
+      expect(remainingEntries.single.message, 'WIP on main: second stash');
+    });
+
+    test('pops a stash and removes it from refs/stash', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('base\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await readme.writeAsString('stashed\n');
+      await repository.stash(
+        author: _signature(1700000100),
+      );
+
+      final popResult = await repository.stashPop();
+
+      expect(popResult.applied, isTrue);
+      expect(popResult.dropped, isTrue);
+      expect(await readme.readAsString(), 'stashed\n');
+      expect(await repository.stashList(), isEmpty);
+      expect(await repository.resolveReferenceObjectId('refs/stash'), isNull);
+    });
+
+    test('keeps the stash when pop encounters a conflict', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('base\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await readme.writeAsString('stashed\n');
+      await repository.stash(
+        author: _signature(1700000100),
+      );
+      await readme.writeAsString('conflicting\n');
+
+      final popResult = await repository.stashPop();
+
+      expect(popResult.status, GitStashPopStatus.conflict);
+      expect(popResult.dropped, isFalse);
+      expect(await readme.readAsString(), 'conflicting\n');
+      expect(await repository.stashList(), hasLength(1));
+    });
+
     test('writes and reads a symbolic reference', () async {
       final fixture = await _createWorkTreeRepository();
       addTearDown(() => fixture.workTree.delete(recursive: true));
