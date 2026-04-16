@@ -1052,6 +1052,180 @@ void main() {
       expect(secondCommit.message, 'Update README\n');
     });
 
+    test('adds directories and tracked deletions to the index', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await Directory(p.join(fixture.workTree.path, 'lib', 'src')).create(
+        recursive: true,
+      );
+      await File(p.join(fixture.workTree.path, 'lib', 'main.dart'))
+          .writeAsString('void main() {}\n');
+      await File(p.join(fixture.workTree.path, 'lib', 'src', 'helper.dart'))
+          .writeAsString('final answer = 42;\n');
+      await File(p.join(fixture.workTree.path, 'obsolete.txt'))
+          .writeAsString('old\n');
+
+      await repository.add(['lib', 'obsolete.txt']);
+      await File(p.join(fixture.workTree.path, 'obsolete.txt')).delete();
+      final index = await repository.add(['obsolete.txt']);
+
+      expect(index.entryForPath('lib/main.dart'), isNotNull);
+      expect(index.entryForPath('lib/src/helper.dart'), isNotNull);
+      expect(index.entryForPath('obsolete.txt'), isNull);
+    });
+
+    test('reports staged, unstaged, and untracked status entries', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      const author = GitCommitSignature(
+        name: 'Alice Example',
+        email: 'alice@example.com',
+        timestampSeconds: 1700000000,
+        timezoneOffset: '+0900',
+      );
+
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await File(p.join(fixture.workTree.path, 'obsolete.txt')).writeAsString(
+        'old\n',
+      );
+      await repository.add(['README.md', 'obsolete.txt']);
+      await repository.commit(
+        author: author,
+        message: 'Initial commit\n',
+      );
+
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello staged\n',
+      );
+      await repository.add(['README.md']);
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello staged and unstaged\n',
+      );
+      await File(p.join(fixture.workTree.path, 'obsolete.txt')).delete();
+      await repository.add(['obsolete.txt']);
+      await File(p.join(fixture.workTree.path, 'notes.txt')).writeAsString(
+        'untracked\n',
+      );
+
+      final status = await repository.status();
+
+      expect(status.isClean, isFalse);
+      expect(status.hasStagedChanges, isTrue);
+      expect(status.hasUnstagedChanges, isTrue);
+      expect(
+        status.entries,
+        orderedEquals([
+          isA<GitStatusEntry>()
+              .having((entry) => entry.path, 'path', 'README.md')
+              .having(
+                (entry) => entry.indexStatus,
+                'indexStatus',
+                GitFileStatus.modified,
+              )
+              .having(
+                (entry) => entry.workTreeStatus,
+                'workTreeStatus',
+                GitFileStatus.modified,
+              ),
+          isA<GitStatusEntry>()
+              .having((entry) => entry.path, 'path', 'notes.txt')
+              .having(
+                (entry) => entry.indexStatus,
+                'indexStatus',
+                GitFileStatus.unchanged,
+              )
+              .having(
+                (entry) => entry.workTreeStatus,
+                'workTreeStatus',
+                GitFileStatus.untracked,
+              ),
+          isA<GitStatusEntry>()
+              .having((entry) => entry.path, 'path', 'obsolete.txt')
+              .having(
+                (entry) => entry.indexStatus,
+                'indexStatus',
+                GitFileStatus.deleted,
+              )
+              .having(
+                (entry) => entry.workTreeStatus,
+                'workTreeStatus',
+                GitFileStatus.unchanged,
+              ),
+        ]),
+      );
+    });
+
+    test('commits the current index through the porcelain helper', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      const author = GitCommitSignature(
+        name: 'Alice Example',
+        email: 'alice@example.com',
+        timestampSeconds: 1700000000,
+        timezoneOffset: '+0900',
+      );
+
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await repository.add(['README.md']);
+
+      final commitId = await repository.commit(
+        author: author,
+        message: 'Initial commit\n',
+      );
+      final headCommitId = await repository.resolveReferenceObjectId('HEAD');
+      final status = await repository.status();
+
+      expect(commitId, headCommitId);
+      expect(status.isClean, isTrue);
+    });
+
+    test('rejects porcelain commits without staged changes', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: const GitCommitSignature(
+          name: 'Alice Example',
+          email: 'alice@example.com',
+          timestampSeconds: 1700000000,
+          timezoneOffset: '+0900',
+        ),
+        message: 'Initial commit\n',
+      );
+
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+
+      expect(
+        repository.commit(
+          author: const GitCommitSignature(
+            name: 'Alice Example',
+            email: 'alice@example.com',
+            timestampSeconds: 1700000100,
+            timezoneOffset: '+0900',
+          ),
+          message: 'No-op commit\n',
+        ),
+        throwsStateError,
+      );
+    });
+
     test('writes and reads a symbolic reference', () async {
       final fixture = await _createWorkTreeRepository();
       addTearDown(() => fixture.workTree.delete(recursive: true));

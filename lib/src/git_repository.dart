@@ -10,7 +10,9 @@ import 'git_index_codec.dart';
 import 'git_loose_object_codec.dart';
 import 'git_object.dart';
 import 'git_object_id.dart';
+import 'git_object_type.dart';
 import 'git_reference.dart';
+import 'git_status.dart';
 import 'git_tree.dart';
 import 'git_tree_codec.dart';
 
@@ -286,6 +288,51 @@ final class GitRepository {
     return updatedIndex;
   }
 
+  Future<GitIndex> add(
+    Iterable<String> relativePaths, {
+    GitIndex? index,
+    GitHashAlgorithm algorithm = GitHashAlgorithm.sha1,
+    bool assumeValid = false,
+    bool skipWorktree = false,
+    bool intentToAdd = false,
+  }) async {
+    var currentIndex = index ??
+        await readIndex() ??
+        GitIndex(
+          checksumAlgorithm: algorithm,
+        );
+
+    final pathsToStage = <String>{};
+    final pathsToRemove = <String>{};
+
+    for (final relativePath in relativePaths) {
+      final targets = await _collectAddTargets(relativePath, currentIndex);
+      pathsToStage.addAll(targets.pathsToStage);
+      pathsToRemove.addAll(targets.pathsToRemove);
+    }
+
+    for (final path in pathsToRemove.toList()..sort()) {
+      currentIndex = currentIndex.withoutPath(path);
+    }
+
+    for (final path in pathsToStage.toList()..sort()) {
+      final entry = await createIndexEntryFromWorkTreePath(
+        path,
+        algorithm: currentIndex.checksumAlgorithm,
+        assumeValid: assumeValid,
+        skipWorktree: skipWorktree,
+        intentToAdd: intentToAdd,
+      );
+      currentIndex = currentIndex.withEntry(entry);
+    }
+
+    await writeIndex(
+      currentIndex,
+      codec: GitIndexCodec(checksumAlgorithm: currentIndex.checksumAlgorithm),
+    );
+    return currentIndex;
+  }
+
   Future<GitObjectId> writeTreeFromIndex(
     GitIndex index, {
     GitTreeCodec? codec,
@@ -388,6 +435,104 @@ final class GitRepository {
         await _resolveWritableReferenceName(referenceName);
     await writeReference(GitReference.direct(writableReferenceName, commitId));
     return commitId;
+  }
+
+  Future<GitObjectId> commit({
+    required GitCommitSignature author,
+    GitCommitSignature? committer,
+    required String message,
+    String referenceName = 'HEAD',
+    bool allowEmpty = false,
+    GitIndex? index,
+    List<GitObjectId>? parents,
+    List<GitCommitHeader> extraHeaders = const [],
+    GitTreeCodec? treeCodec,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+  }) async {
+    final effectiveIndex = index ?? await readIndex() ?? const GitIndex();
+    final treeId = await writeTreeFromIndex(
+      effectiveIndex,
+      codec: treeCodec,
+    );
+
+    if (!allowEmpty) {
+      final currentCommitId = await resolveReferenceObjectId(referenceName);
+      final currentTreeId = currentCommitId == null
+          ? null
+          : await _readCommitTreeId(currentCommitId, codec: commitCodec);
+      final hasStagedChanges = currentTreeId == null
+          ? effectiveIndex.entries.isNotEmpty
+          : treeId != currentTreeId;
+      if (!hasStagedChanges) {
+        throw StateError('No staged changes to commit.');
+      }
+    }
+
+    return commitIndex(
+      effectiveIndex,
+      author: author,
+      committer: committer,
+      message: message,
+      referenceName: referenceName,
+      parents: parents,
+      extraHeaders: extraHeaders,
+      treeCodec: treeCodec,
+      commitCodec: commitCodec,
+    );
+  }
+
+  Future<GitStatus> status({
+    String referenceName = 'HEAD',
+    GitIndex? index,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitTreeCodec? treeCodec,
+  }) async {
+    if (bare) {
+      throw StateError('Bare repositories do not have a working tree.');
+    }
+
+    final effectiveIndex = index ?? await readIndex() ?? const GitIndex();
+    if (effectiveIndex.entries.any((entry) => entry.stage != 0)) {
+      throw StateError(
+        'Status does not yet support indexes with unmerged entries.',
+      );
+    }
+
+    final headEntries = await _readReferenceTreeEntries(
+      referenceName,
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+    final workTreeEntries = await _readWorkTreeEntries(
+      effectiveIndex: effectiveIndex,
+    );
+    final paths = <String>{
+      ...headEntries.keys,
+      ...effectiveIndex.entries.map((entry) => entry.path),
+      ...workTreeEntries.keys,
+    }.toList()
+      ..sort();
+
+    final statusEntries = <GitStatusEntry>[];
+    for (final path in paths) {
+      final indexEntry = effectiveIndex.entryForPath(path);
+      final indexStatus = _compareIndexStatus(headEntries[path], indexEntry);
+      final workTreeStatus =
+          _compareWorkTreeStatus(indexEntry, workTreeEntries[path]);
+      if (indexStatus == GitFileStatus.unchanged &&
+          workTreeStatus == GitFileStatus.unchanged) {
+        continue;
+      }
+      statusEntries.add(
+        GitStatusEntry(
+          path: path,
+          indexStatus: indexStatus,
+          workTreeStatus: workTreeStatus,
+        ),
+      );
+    }
+
+    return GitStatus(entries: statusEntries);
   }
 
   String resolveReferencePath(String referenceName) {
@@ -495,6 +640,29 @@ final class GitRepository {
     return p.normalize(trimmed);
   }
 
+  String _normalizeRelativeWorkTreePath(String relativePath) {
+    final normalized = p.normalize(relativePath.trim());
+    if (normalized.isEmpty || p.isAbsolute(normalized)) {
+      throw ArgumentError.value(
+        relativePath,
+        'relativePath',
+        'Working tree paths must be non-empty relative paths.',
+      );
+    }
+
+    final repositoryRelativePath = p.posix.joinAll(p.split(normalized));
+    final segments = p.posix.split(repositoryRelativePath);
+    if (segments.isNotEmpty && segments.first == '.git') {
+      throw ArgumentError.value(
+        relativePath,
+        'relativePath',
+        'Working tree paths must not point inside the .git directory.',
+      );
+    }
+
+    return repositoryRelativePath;
+  }
+
   Future<String> _resolveWritableReferenceName(String referenceName) async {
     final reference = await readReference(referenceName);
     if (reference == null) {
@@ -505,6 +673,268 @@ final class GitRepository {
       GitSymbolicReferenceTarget(:final referenceName) => referenceName,
       _ => reference.name,
     };
+  }
+
+  Future<({List<String> pathsToStage, List<String> pathsToRemove})>
+      _collectAddTargets(
+    String relativePath,
+    GitIndex index,
+  ) async {
+    final normalizedPath = _normalizeRelativeWorkTreePath(relativePath);
+    final absolutePath = resolveWorkTreePath(normalizedPath);
+    final entityType = await FileSystemEntity.type(
+      absolutePath,
+      followLinks: false,
+    );
+
+    switch (entityType) {
+      case FileSystemEntityType.file:
+      case FileSystemEntityType.link:
+        return (
+          pathsToStage: [normalizedPath],
+          pathsToRemove: const <String>[],
+        );
+      case FileSystemEntityType.directory:
+        final pathsToStage =
+            await _listWorkTreeFilesInDirectory(normalizedPath);
+        final pathsToRemove = <String>[];
+        for (final entry in index.entries) {
+          if (!_pathEqualsOrWithin(entry.path, normalizedPath)) {
+            continue;
+          }
+          final entryType = await FileSystemEntity.type(
+            resolveWorkTreePath(entry.path),
+            followLinks: false,
+          );
+          if (entryType == FileSystemEntityType.notFound) {
+            pathsToRemove.add(entry.path);
+          }
+        }
+        if (pathsToStage.isEmpty && pathsToRemove.isEmpty) {
+          throw ArgumentError.value(
+            relativePath,
+            'relativePath',
+            'No stageable files were found for the requested path.',
+          );
+        }
+        return (
+          pathsToStage: pathsToStage,
+          pathsToRemove: pathsToRemove,
+        );
+      case FileSystemEntityType.notFound:
+        final pathsToRemove = [
+          for (final entry in index.entries)
+            if (_pathEqualsOrWithin(entry.path, normalizedPath)) entry.path,
+        ];
+        if (pathsToRemove.isEmpty) {
+          throw ArgumentError.value(
+            relativePath,
+            'relativePath',
+            'No tracked files matched the requested path.',
+          );
+        }
+        return (
+          pathsToStage: const <String>[],
+          pathsToRemove: pathsToRemove,
+        );
+      default:
+        throw ArgumentError.value(
+          relativePath,
+          'relativePath',
+          'Working tree entries must point to files, symbolic links, or directories.',
+        );
+    }
+  }
+
+  static GitFileStatus _compareIndexStatus(
+    _GitTreeSnapshotEntry? headEntry,
+    GitIndexEntry? indexEntry,
+  ) {
+    if (headEntry == null && indexEntry == null) {
+      return GitFileStatus.unchanged;
+    }
+    if (headEntry == null) {
+      return GitFileStatus.added;
+    }
+    if (indexEntry == null) {
+      return GitFileStatus.deleted;
+    }
+    if (headEntry.objectId == indexEntry.objectId &&
+        headEntry.mode == indexEntry.treeMode) {
+      return GitFileStatus.unchanged;
+    }
+    return GitFileStatus.modified;
+  }
+
+  static GitFileStatus _compareWorkTreeStatus(
+    GitIndexEntry? indexEntry,
+    _GitWorkTreeSnapshotEntry? workTreeEntry,
+  ) {
+    if (indexEntry == null && workTreeEntry == null) {
+      return GitFileStatus.unchanged;
+    }
+    if (indexEntry == null) {
+      return GitFileStatus.untracked;
+    }
+    if (workTreeEntry == null) {
+      return GitFileStatus.deleted;
+    }
+    if (indexEntry.objectId == workTreeEntry.objectId &&
+        indexEntry.treeMode == workTreeEntry.mode) {
+      return GitFileStatus.unchanged;
+    }
+    return GitFileStatus.modified;
+  }
+
+  static bool _pathEqualsOrWithin(String path, String prefix) {
+    return prefix == '.' || path == prefix || path.startsWith('$prefix/');
+  }
+
+  Future<GitObjectId> _readCommitTreeId(
+    GitObjectId commitId, {
+    required GitCommitCodec codec,
+  }) async {
+    final commitObject = await readLooseObject(commitId);
+    if (commitObject == null || commitObject.type != GitObjectType.commit) {
+      throw StateError('Missing commit object for $commitId.');
+    }
+    return codec.decode(commitObject.bytes).tree;
+  }
+
+  Future<Map<String, _GitTreeSnapshotEntry>> _readReferenceTreeEntries(
+    String referenceName, {
+    required GitCommitCodec commitCodec,
+    GitTreeCodec? treeCodec,
+  }) async {
+    final commitId = await resolveReferenceObjectId(referenceName);
+    if (commitId == null) {
+      return <String, _GitTreeSnapshotEntry>{};
+    }
+
+    final treeId = await _readCommitTreeId(commitId, codec: commitCodec);
+    return _readTreeEntries(
+      treeId,
+      codec: treeCodec ?? GitTreeCodec(algorithm: treeId.algorithm),
+    );
+  }
+
+  Future<Map<String, _GitTreeSnapshotEntry>> _readTreeEntries(
+    GitObjectId treeId, {
+    required GitTreeCodec codec,
+    String prefix = '',
+  }) async {
+    final treeObject = await readLooseObject(treeId);
+    if (treeObject == null || treeObject.type != GitObjectType.tree) {
+      throw StateError('Missing tree object for $treeId.');
+    }
+
+    final entries = codec.decode(treeObject.bytes);
+    final snapshots = <String, _GitTreeSnapshotEntry>{};
+    for (final entry in entries) {
+      final entryPath =
+          prefix.isEmpty ? entry.utf8Name : '$prefix/${entry.utf8Name}';
+      if (entry.mode == '040000') {
+        snapshots.addAll(
+          await _readTreeEntries(
+            entry.objectId,
+            codec: codec,
+            prefix: entryPath,
+          ),
+        );
+      } else {
+        snapshots[entryPath] = _GitTreeSnapshotEntry(
+          objectId: entry.objectId,
+          mode: entry.mode,
+        );
+      }
+    }
+    return snapshots;
+  }
+
+  Future<Map<String, _GitWorkTreeSnapshotEntry>> _readWorkTreeEntries({
+    required GitIndex effectiveIndex,
+  }) async {
+    final paths = await _listWorkTreeFilesInDirectory('.');
+    final entries = <String, _GitWorkTreeSnapshotEntry>{};
+    for (final path in paths) {
+      final indexEntry = effectiveIndex.entryForPath(path);
+      final algorithm =
+          indexEntry?.objectId.algorithm ?? effectiveIndex.checksumAlgorithm;
+      entries[path] = await _readWorkTreeEntry(
+        path,
+        algorithm: algorithm,
+      );
+    }
+    return entries;
+  }
+
+  Future<_GitWorkTreeSnapshotEntry> _readWorkTreeEntry(
+    String relativePath, {
+    required GitHashAlgorithm algorithm,
+  }) async {
+    final absolutePath = resolveWorkTreePath(relativePath);
+    final entityType = await FileSystemEntity.type(
+      absolutePath,
+      followLinks: false,
+    );
+    final stat = await FileStat.stat(absolutePath);
+
+    return switch (entityType) {
+      FileSystemEntityType.file => _GitWorkTreeSnapshotEntry(
+          objectId: GitObject.blob(
+            await File(absolutePath).readAsBytes(),
+          ).id(algorithm: algorithm),
+          mode: switch (_fileModeFromStat(stat)) {
+            GitIndexEntry.regularFileMode => '100644',
+            GitIndexEntry.executableFileMode => '100755',
+            _ => throw StateError('Unsupported file mode for $relativePath.'),
+          },
+        ),
+      FileSystemEntityType.link => _GitWorkTreeSnapshotEntry(
+          objectId: GitObject.blob(
+            (await Link(absolutePath).target()).codeUnits,
+          ).id(algorithm: algorithm),
+          mode: '120000',
+        ),
+      _ => throw StateError(
+          'Working tree snapshot paths must resolve to files or symbolic links.',
+        ),
+    };
+  }
+
+  Future<List<String>> _listWorkTreeFilesInDirectory(
+    String relativeDirectoryPath,
+  ) async {
+    final absoluteDirectoryPath = resolveWorkTreePath(relativeDirectoryPath);
+    final directory = Directory(absoluteDirectoryPath);
+    if (!await directory.exists()) {
+      return <String>[];
+    }
+
+    final paths = <String>[];
+    await for (final entity
+        in directory.list(recursive: true, followLinks: false)) {
+      final relativePath = _toRepositoryRelativePath(entity.path);
+      if (_pathEqualsOrWithin(relativePath, '.git')) {
+        continue;
+      }
+      if (entity is File || entity is Link) {
+        paths.add(relativePath);
+      }
+    }
+    paths.sort();
+    return paths;
+  }
+
+  String _toRepositoryRelativePath(String absolutePath) {
+    return p.posix.joinAll(
+      p.split(
+        p.relative(
+          p.normalize(p.absolute(absolutePath)),
+          from: p.normalize(p.absolute(path)),
+        ),
+      ),
+    );
   }
 
   Future<GitObjectId> _writeTreeForPath(
@@ -593,4 +1023,24 @@ final class GitRepository {
 
     return leftBytes.length - rightBytes.length;
   }
+}
+
+final class _GitTreeSnapshotEntry {
+  const _GitTreeSnapshotEntry({
+    required this.objectId,
+    required this.mode,
+  });
+
+  final GitObjectId objectId;
+  final String mode;
+}
+
+final class _GitWorkTreeSnapshotEntry {
+  const _GitWorkTreeSnapshotEntry({
+    required this.objectId,
+    required this.mode,
+  });
+
+  final GitObjectId objectId;
+  final String mode;
 }
