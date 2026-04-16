@@ -28,8 +28,9 @@ parsing/encoding through `GitDiffCodec` plus focused `branch(...)`,
 with dry-run operation results plus remote configuration and remote-tracking ref
 helpers, plus filesystem-remote `fetch(...)` / `push(...)` / fast-forward
 `pull(...)` plumbing plus basic filesystem `clone(...)` and text-oriented
-`merge(...)`, including pack-backed repository object reads, rather than
-shelling out to the Git CLI.
+`merge(...)`, including pack-backed repository object reads, pack import/export
+flows, and missing-object transfer negotiation for filesystem remotes, rather
+than shelling out to the Git CLI.
 
 ## Initial API
 
@@ -110,7 +111,7 @@ print(head.name);
   Add `worktree(...)`, dry-run modes, stable ordering, atomic updates, and
   structured operation results so coding agents can make and recover from
   changes safely.
-- [ ] Remote transport and sync
+- [x] Remote transport and sync
   Implement the remote plumbing needed for `fetch(...)`, `push(...)`, and
   `pull(...)`, including remote refs, pack negotiation, fetch/upload flows, and
   safe local integration points.

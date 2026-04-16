@@ -23,6 +23,7 @@ import 'git_merge.dart';
 import 'git_object.dart';
 import 'git_object_id.dart';
 import 'git_object_type.dart';
+import 'git_pack.dart';
 import 'git_pack_codec.dart';
 import 'git_pack_index_codec.dart';
 import 'git_pack_resolver.dart';
@@ -3044,51 +3045,23 @@ final class GitRepository {
     required GitCommitCodec commitCodec,
     GitTreeCodec? treeCodec,
   }) async {
-    final queue = <GitObjectId>[rootObjectId];
-    final visited = <GitObjectId>{};
-    var copiedObjects = 0;
-
-    while (queue.isNotEmpty) {
-      final objectId = queue.removeLast();
-      if (!visited.add(objectId)) {
-        continue;
-      }
-
-      final sourceObject = await readObject(objectId);
-      if (sourceObject == null) {
-        throw StateError('Local repository is missing loose object $objectId.');
-      }
-      final destinationObject =
-          await destinationRepository.readObject(objectId);
-      if (destinationObject == null) {
-        copiedObjects++;
-        if (!dryRun) {
-          await destinationRepository.writeLooseObject(
-            sourceObject,
-            algorithm: objectId.algorithm,
-          );
-        }
-      }
-
-      switch (sourceObject.type) {
-        case GitObjectType.blob:
-          break;
-        case GitObjectType.commit:
-          final commit = commitCodec.decode(sourceObject.bytes);
-          queue.add(commit.tree);
-          queue.addAll(commit.parents);
-        case GitObjectType.tree:
-          final effectiveTreeCodec = treeCodec?.algorithm == objectId.algorithm
-              ? treeCodec!
-              : GitTreeCodec(algorithm: objectId.algorithm);
-          final entries = effectiveTreeCodec.decode(sourceObject.bytes);
-          queue.addAll(entries.map((entry) => entry.objectId));
-        case GitObjectType.tag:
-          queue.add(_readTagTargetObjectId(sourceObject.bytes));
-      }
+    final missingObjectIds = await _collectMissingReachableObjectIds(
+      rootObjectId,
+      sourceObjectReader: readObject,
+      destinationObjectReader: destinationRepository.readObject,
+      missingSourceDescription: 'Local repository',
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+    if (!dryRun && missingObjectIds.isNotEmpty) {
+      await destinationRepository._importPackBytes(
+        await _exportPackForObjectIds(
+          missingObjectIds,
+          objectReader: readObject,
+        ),
+      );
     }
-
-    return copiedObjects;
+    return missingObjectIds.length;
   }
 
   Future<void> _ensurePushDestinationSafe(
@@ -3114,9 +3087,36 @@ final class GitRepository {
     required GitCommitCodec commitCodec,
     GitTreeCodec? treeCodec,
   }) async {
+    final missingObjectIds = await _collectMissingReachableObjectIds(
+      rootObjectId,
+      sourceObjectReader: remoteRepository.readObject,
+      destinationObjectReader: readObject,
+      missingSourceDescription: 'Remote',
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+    if (!dryRun && missingObjectIds.isNotEmpty) {
+      await _importPackBytes(
+        await remoteRepository._exportPackForObjectIds(
+          missingObjectIds,
+          objectReader: remoteRepository.readObject,
+        ),
+      );
+    }
+    return missingObjectIds.length;
+  }
+
+  Future<List<GitObjectId>> _collectMissingReachableObjectIds(
+    GitObjectId rootObjectId, {
+    required Future<GitObject?> Function(GitObjectId) sourceObjectReader,
+    required Future<GitObject?> Function(GitObjectId) destinationObjectReader,
+    required String missingSourceDescription,
+    required GitCommitCodec commitCodec,
+    GitTreeCodec? treeCodec,
+  }) async {
     final queue = <GitObjectId>[rootObjectId];
     final visited = <GitObjectId>{};
-    var copiedObjects = 0;
+    final missingObjectIds = <GitObjectId>[];
 
     while (queue.isNotEmpty) {
       final objectId = queue.removeLast();
@@ -3124,40 +3124,142 @@ final class GitRepository {
         continue;
       }
 
-      final localObject = await readObject(objectId);
-      final remoteObject = await remoteRepository.readObject(objectId);
-      if (remoteObject == null) {
-        throw StateError('Remote is missing loose object $objectId.');
+      final sourceObject = await sourceObjectReader(objectId);
+      if (sourceObject == null) {
+        throw StateError(
+          '$missingSourceDescription is missing object $objectId.',
+        );
       }
-      if (localObject == null) {
-        copiedObjects++;
-        if (!dryRun) {
-          await writeLooseObject(
-            remoteObject,
-            algorithm: objectId.algorithm,
-          );
-        }
+      final destinationObject = await destinationObjectReader(objectId);
+      if (destinationObject == null) {
+        missingObjectIds.add(objectId);
       }
 
-      switch (remoteObject.type) {
+      switch (sourceObject.type) {
         case GitObjectType.blob:
           break;
         case GitObjectType.commit:
-          final commit = commitCodec.decode(remoteObject.bytes);
+          final commit = commitCodec.decode(sourceObject.bytes);
           queue.add(commit.tree);
           queue.addAll(commit.parents);
         case GitObjectType.tree:
           final effectiveTreeCodec = treeCodec?.algorithm == objectId.algorithm
               ? treeCodec!
               : GitTreeCodec(algorithm: objectId.algorithm);
-          final entries = effectiveTreeCodec.decode(remoteObject.bytes);
+          final entries = effectiveTreeCodec.decode(sourceObject.bytes);
           queue.addAll(entries.map((entry) => entry.objectId));
         case GitObjectType.tag:
-          queue.add(_readTagTargetObjectId(remoteObject.bytes));
+          queue.add(_readTagTargetObjectId(sourceObject.bytes));
       }
     }
 
-    return copiedObjects;
+    return missingObjectIds;
+  }
+
+  Future<List<int>> _exportPackForObjectIds(
+    List<GitObjectId> objectIds, {
+    required Future<GitObject?> Function(GitObjectId) objectReader,
+  }) async {
+    if (objectIds.isEmpty) {
+      return const <int>[];
+    }
+
+    final algorithm = objectIds.first.algorithm;
+    final entries = <GitPackObjectEntry>[];
+    for (final objectId in objectIds) {
+      if (objectId.algorithm != algorithm) {
+        throw StateError(
+          'Pack export requires all object ids to use the same algorithm.',
+        );
+      }
+      final object = await objectReader(objectId);
+      if (object == null) {
+        throw StateError('Missing object for pack export: $objectId.');
+      }
+      entries.add(GitPackObjectEntry(object));
+    }
+
+    return GitPackCodec(
+      checksumAlgorithm: algorithm,
+    ).encode(
+      GitPack(
+        checksumAlgorithm: algorithm,
+        entries: entries,
+      ),
+    );
+  }
+
+  Future<int> _importPackBytes(List<int> packBytes) async {
+    if (packBytes.isEmpty) {
+      return 0;
+    }
+
+    final algorithm = _detectPackChecksumAlgorithm(packBytes);
+    final packCodec = GitPackCodec(checksumAlgorithm: algorithm);
+    final pack = packCodec.decode(packBytes);
+    final packResolver = GitPackResolver(objectIdAlgorithm: algorithm);
+    final resolvedEntries = await packResolver.resolve(
+      pack,
+      externalBaseResolver: readObject,
+    );
+    final packIndexCodec = GitPackIndexCodec(checksumAlgorithm: algorithm);
+    final index = packIndexCodec.build(
+      packBytes,
+      objectIdsInPackOrder: [
+        for (final entry in resolvedEntries) entry.objectId,
+      ],
+    );
+    final packDirectory = await Directory(
+      p.join(objectDirectoryPath, 'pack'),
+    ).create(recursive: true);
+    final packBaseName = 'pack-${index.packChecksum!.hex}';
+    final packFile = File(p.join(packDirectory.path, '$packBaseName.pack'));
+    final indexFile = File(p.join(packDirectory.path, '$packBaseName.idx'));
+    if (!await packFile.exists()) {
+      await packFile.writeAsBytes(packBytes, flush: true);
+    }
+    if (!await indexFile.exists()) {
+      await indexFile.writeAsBytes(
+        packIndexCodec.encode(index),
+        flush: true,
+      );
+    }
+    return resolvedEntries.length;
+  }
+
+  static GitHashAlgorithm _detectPackChecksumAlgorithm(List<int> packBytes) {
+    if (packBytes.length < 12 + GitHashAlgorithm.sha1.digestLength) {
+      throw const FormatException('Pack file is too short.');
+    }
+    if (packBytes.length >= 12 + GitHashAlgorithm.sha256.digestLength) {
+      final sha256Checksum = GitObjectId.compute(
+        packBytes.sublist(
+            0, packBytes.length - GitHashAlgorithm.sha256.digestLength),
+        algorithm: GitHashAlgorithm.sha256,
+      );
+      final actualSha256Checksum = GitObjectId.fromBytes(
+        packBytes
+            .sublist(packBytes.length - GitHashAlgorithm.sha256.digestLength),
+      );
+      if (sha256Checksum == actualSha256Checksum) {
+        return GitHashAlgorithm.sha256;
+      }
+    }
+
+    final sha1Checksum = GitObjectId.compute(
+      packBytes.sublist(
+          0, packBytes.length - GitHashAlgorithm.sha1.digestLength),
+      algorithm: GitHashAlgorithm.sha1,
+    );
+    final actualSha1Checksum = GitObjectId.fromBytes(
+      packBytes.sublist(packBytes.length - GitHashAlgorithm.sha1.digestLength),
+    );
+    if (sha1Checksum == actualSha1Checksum) {
+      return GitHashAlgorithm.sha1;
+    }
+    throw const FormatException(
+      'Pack checksum does not match supported algorithms.',
+    );
   }
 
   Future<bool> _canFastForwardFetchedReference(

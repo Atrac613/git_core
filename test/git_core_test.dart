@@ -2701,6 +2701,11 @@ void main() {
         (await localRepository.show('refs/remotes/origin/feature'))?.type,
         GitObjectType.commit,
       );
+      expect(await localRepository.readLooseObject(featureCommitId), isNull);
+      expect(
+        (await localRepository.readObject(featureCommitId))?.type,
+        GitObjectType.commit,
+      );
       expect(
         secondFetch.references.map((reference) => reference.status),
         everyElement(GitFetchReferenceStatus.upToDate),
@@ -2845,8 +2850,9 @@ void main() {
         await remoteRepository.resolveReferenceObjectId('refs/heads/main'),
         commitId,
       );
+      expect(await remoteRepository.readLooseObject(commitId), isNull);
       expect(
-        (await remoteRepository.readLooseObject(commitId))?.type,
+        (await remoteRepository.readObject(commitId))?.type,
         GitObjectType.commit,
       );
       expect(
