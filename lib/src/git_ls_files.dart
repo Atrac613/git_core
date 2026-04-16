@@ -6,19 +6,29 @@ final class GitLsFilesEntry {
     required this.objectId,
     required this.mode,
     this.stage = 0,
-  }) : untracked = false;
+  })  : untracked = false,
+        ignored = false;
 
   const GitLsFilesEntry.untracked(this.path)
       : objectId = null,
         mode = null,
         stage = 0,
-        untracked = true;
+        untracked = true,
+        ignored = false;
+
+  const GitLsFilesEntry.ignored(this.path)
+      : objectId = null,
+        mode = null,
+        stage = 0,
+        untracked = false,
+        ignored = true;
 
   final String path;
   final GitObjectId? objectId;
   final int? mode;
   final int stage;
   final bool untracked;
+  final bool ignored;
 
-  bool get tracked => !untracked;
+  bool get tracked => !untracked && !ignored;
 }

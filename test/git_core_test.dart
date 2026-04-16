@@ -1205,6 +1205,39 @@ void main() {
       expect(index.entryForPath('obsolete.txt'), isNull);
     });
 
+    test(
+      'supports wildcard pathspecs and optional ignored files when adding',
+      () async {
+        final fixture = await _createWorkTreeRepository();
+        addTearDown(() => fixture.workTree.delete(recursive: true));
+
+        final repository = fixture.repository;
+        await Directory(p.join(fixture.workTree.path, 'lib', 'src')).create(
+          recursive: true,
+        );
+        await File(p.join(fixture.workTree.path, '.gitignore')).writeAsString(
+          '*.log\n',
+        );
+        await File(p.join(fixture.workTree.path, 'lib', 'main.dart'))
+            .writeAsString('void main() {}\n');
+        await File(p.join(fixture.workTree.path, 'lib', 'src', 'helper.dart'))
+            .writeAsString('final answer = 42;\n');
+        await File(p.join(fixture.workTree.path, 'build.log')).writeAsString(
+          'ignored\n',
+        );
+
+        var index = await repository.add(['*.dart', '*.log']);
+
+        expect(index.entryForPath('lib/main.dart'), isNotNull);
+        expect(index.entryForPath('lib/src/helper.dart'), isNotNull);
+        expect(index.entryForPath('build.log'), isNull);
+
+        index = await repository.add(['*.log'], includeIgnored: true);
+
+        expect(index.entryForPath('build.log'), isNotNull);
+      },
+    );
+
     test('reports staged, unstaged, and untracked status entries', () async {
       final fixture = await _createWorkTreeRepository();
       addTearDown(() => fixture.workTree.delete(recursive: true));
@@ -1288,6 +1321,70 @@ void main() {
               ),
         ]),
       );
+    });
+
+    test('filters status by pathspec and can surface ignored files', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await Directory(p.join(fixture.workTree.path, 'lib')).create();
+      await File(p.join(fixture.workTree.path, '.gitignore')).writeAsString(
+        '*.log\n',
+      );
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await File(p.join(fixture.workTree.path, 'lib', 'main.dart'))
+          .writeAsString('void main() {}\n');
+      await repository.add(['README.md', 'lib/main.dart']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello world\n',
+      );
+      await File(p.join(fixture.workTree.path, 'lib', 'main.dart'))
+          .writeAsString('void main() => print(42);\n');
+      await File(p.join(fixture.workTree.path, 'lib', 'build.log'))
+          .writeAsString('ignored\n');
+
+      final ignoredOnlyStatus = await repository.status(
+        pathspecs: ['*.log'],
+        includeIgnored: true,
+      );
+      final scopedStatus = await repository.status(
+        pathspecs: ['lib'],
+        includeIgnored: true,
+      );
+
+      expect(ignoredOnlyStatus.isClean, isTrue);
+      expect(ignoredOnlyStatus.hasUnstagedChanges, isFalse);
+      expect(
+        ignoredOnlyStatus.entries,
+        orderedEquals([
+          isA<GitStatusEntry>()
+              .having((entry) => entry.path, 'path', 'lib/build.log')
+              .having(
+                (entry) => entry.indexStatus,
+                'indexStatus',
+                GitFileStatus.unchanged,
+              )
+              .having(
+                (entry) => entry.workTreeStatus,
+                'workTreeStatus',
+                GitFileStatus.ignored,
+              ),
+        ]),
+      );
+      expect(scopedStatus.entries.map((entry) => entry.path), [
+        'lib/build.log',
+        'lib/main.dart',
+      ]);
+      expect(scopedStatus.entries.first.workTreeStatus, GitFileStatus.ignored);
+      expect(scopedStatus.entries.last.workTreeStatus, GitFileStatus.modified);
     });
 
     test('commits the current index through the porcelain helper', () async {
@@ -1390,6 +1487,42 @@ void main() {
               .having((entry) => entry.untracked, 'untracked', isTrue),
         ]),
       );
+    });
+
+    test('filters ls-files output and can include ignored entries', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await Directory(p.join(fixture.workTree.path, 'lib')).create();
+      await File(p.join(fixture.workTree.path, '.gitignore')).writeAsString(
+        '*.log\n',
+      );
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await File(p.join(fixture.workTree.path, 'lib', 'main.dart'))
+          .writeAsString('void main() {}\n');
+      await File(p.join(fixture.workTree.path, 'lib', 'notes.txt'))
+          .writeAsString('untracked\n');
+      await File(p.join(fixture.workTree.path, 'lib', 'build.log'))
+          .writeAsString('ignored\n');
+
+      await repository.add(['README.md', 'lib/main.dart']);
+      final entries = await repository.lsFiles(
+        includeUntracked: true,
+        includeIgnored: true,
+        pathspecs: ['lib'],
+      );
+
+      expect(entries.map((entry) => entry.path), [
+        'lib/build.log',
+        'lib/main.dart',
+        'lib/notes.txt',
+      ]);
+      expect(entries[0].ignored, isTrue);
+      expect(entries[1].tracked, isTrue);
+      expect(entries[2].untracked, isTrue);
     });
 
     test('resolves revisions and parent traversals', () async {
@@ -1550,6 +1683,56 @@ void main() {
           (GitDiffLineType.addition, 'untracked\n'),
         ]),
       );
+    });
+
+    test('filters diffs by pathspec and can include ignored files', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await Directory(p.join(fixture.workTree.path, 'lib')).create();
+      await File(p.join(fixture.workTree.path, '.gitignore')).writeAsString(
+        '*.log\n',
+      );
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await File(p.join(fixture.workTree.path, 'lib', 'main.dart'))
+          .writeAsString('void main() {}\n');
+      await repository.add(['README.md', 'lib/main.dart']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello world\n',
+      );
+      await File(p.join(fixture.workTree.path, 'lib', 'main.dart'))
+          .writeAsString('void main() => print(42);\n');
+      await File(p.join(fixture.workTree.path, 'notes.txt')).writeAsString(
+        'untracked\n',
+      );
+      await File(p.join(fixture.workTree.path, 'lib', 'build.log'))
+          .writeAsString('ignored\n');
+
+      final scopedEntries = await repository.diff(
+        includeUntracked: true,
+        pathspecs: ['lib'],
+      );
+      final ignoredEntries = await repository.diff(
+        includeUntracked: true,
+        includeIgnored: true,
+        pathspecs: ['lib'],
+      );
+
+      expect(scopedEntries.map((entry) => entry.path), ['lib/main.dart']);
+      expect(ignoredEntries.map((entry) => entry.path), [
+        'lib/build.log',
+        'lib/main.dart',
+      ]);
+      expect(ignoredEntries.first.changeType, GitDiffChangeType.added);
+      expect(ignoredEntries.last.changeType, GitDiffChangeType.modified);
     });
 
     test('marks binary changes without generating hunks', () async {

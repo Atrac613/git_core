@@ -1005,6 +1005,7 @@ final class GitRepository {
     bool assumeValid = false,
     bool skipWorktree = false,
     bool intentToAdd = false,
+    bool includeIgnored = false,
   }) async {
     var currentIndex = index ??
         await readIndex() ??
@@ -1016,7 +1017,11 @@ final class GitRepository {
     final pathsToRemove = <String>{};
 
     for (final relativePath in relativePaths) {
-      final targets = await _collectAddTargets(relativePath, currentIndex);
+      final targets = await _collectAddTargetsForPathspec(
+        relativePath,
+        currentIndex,
+        includeIgnored: includeIgnored,
+      );
       pathsToStage.addAll(targets.pathsToStage);
       pathsToRemove.addAll(targets.pathsToRemove);
     }
@@ -1194,6 +1199,8 @@ final class GitRepository {
   Future<GitStatus> status({
     String referenceName = 'HEAD',
     GitIndex? index,
+    Iterable<String>? pathspecs,
+    bool includeIgnored = false,
     GitCommitCodec commitCodec = const GitCommitCodec(),
     GitTreeCodec? treeCodec,
   }) async {
@@ -1222,13 +1229,26 @@ final class GitRepository {
       ...workTreeEntries.keys,
     }.toList()
       ..sort();
+    final filteredPaths = _filterPathsByPathspecs(
+      paths,
+      pathspecs,
+    );
 
     final statusEntries = <GitStatusEntry>[];
-    for (final path in paths) {
+    for (final path in filteredPaths) {
       final indexEntry = effectiveIndex.entryForPath(path);
       final indexStatus = _compareIndexStatus(headEntries[path], indexEntry);
-      final workTreeStatus =
+      var workTreeStatus =
           _compareWorkTreeStatus(indexEntry, workTreeEntries[path]);
+      if (workTreeStatus == GitFileStatus.untracked) {
+        final ignoreMatches = await checkIgnore([path]);
+        if (ignoreMatches.isNotEmpty) {
+          if (!includeIgnored) {
+            continue;
+          }
+          workTreeStatus = GitFileStatus.ignored;
+        }
+      }
       if (indexStatus == GitFileStatus.unchanged &&
           workTreeStatus == GitFileStatus.unchanged) {
         continue;
@@ -1248,19 +1268,22 @@ final class GitRepository {
   Future<List<GitLsFilesEntry>> lsFiles({
     GitIndex? index,
     bool includeUntracked = false,
+    bool includeIgnored = false,
+    Iterable<String>? pathspecs,
   }) async {
     final effectiveIndex = index ?? await readIndex() ?? const GitIndex();
     final entries = <GitLsFilesEntry>[
       for (final entry in effectiveIndex.entries)
-        GitLsFilesEntry.tracked(
-          path: entry.path,
-          objectId: entry.objectId,
-          mode: entry.mode,
-          stage: entry.stage,
-        ),
+        if (_pathMatchesAnyPathspec(entry.path, pathspecs))
+          GitLsFilesEntry.tracked(
+            path: entry.path,
+            objectId: entry.objectId,
+            mode: entry.mode,
+            stage: entry.stage,
+          ),
     ];
 
-    if (includeUntracked) {
+    if (includeUntracked || includeIgnored) {
       if (bare) {
         throw StateError('Bare repositories do not have a working tree.');
       }
@@ -1270,8 +1293,18 @@ final class GitRepository {
       };
       final workTreePaths = await _listWorkTreeFilesInDirectory('.');
       for (final path in workTreePaths) {
+        if (!_pathMatchesAnyPathspec(path, pathspecs)) {
+          continue;
+        }
         if (!trackedPaths.contains(path)) {
-          entries.add(GitLsFilesEntry.untracked(path));
+          final ignoreMatches = await checkIgnore([path]);
+          if (ignoreMatches.isNotEmpty) {
+            if (includeIgnored) {
+              entries.add(GitLsFilesEntry.ignored(path));
+            }
+          } else if (includeUntracked) {
+            entries.add(GitLsFilesEntry.untracked(path));
+          }
         }
       }
     }
@@ -1381,6 +1414,8 @@ final class GitRepository {
     String referenceName = 'HEAD',
     bool staged = false,
     bool includeUntracked = false,
+    bool includeIgnored = false,
+    Iterable<String>? pathspecs,
     GitIndex? index,
     GitCommitCodec commitCodec = const GitCommitCodec(),
     GitTreeCodec? treeCodec,
@@ -1405,9 +1440,10 @@ final class GitRepository {
         ...indexEntries.keys,
       }.toList()
         ..sort();
+      final filteredPaths = _filterPathsByPathspecs(paths, pathspecs);
 
       final diffEntries = <GitDiffEntry>[];
-      for (final path in paths) {
+      for (final path in filteredPaths) {
         final referenceEntry = referenceEntries[path];
         final indexEntry = indexEntries[path];
         final changeType = _toDiffChangeType(
@@ -1453,11 +1489,18 @@ final class GitRepository {
       if (includeUntracked) ...workTreeEntries.keys,
     }.toList()
       ..sort();
+    final filteredPaths = _filterPathsByPathspecs(paths, pathspecs);
 
     final diffEntries = <GitDiffEntry>[];
-    for (final path in paths) {
+    for (final path in filteredPaths) {
       final indexEntry = effectiveIndex.entryForPath(path);
       final workTreeEntry = workTreeEntries[path];
+      if (indexEntry == null && workTreeEntry != null) {
+        final ignoreMatches = await checkIgnore([path]);
+        if (ignoreMatches.isNotEmpty && !includeIgnored) {
+          continue;
+        }
+      }
       final changeType = _toDiffChangeType(
         _compareWorkTreeStatus(indexEntry, workTreeEntry),
       );
@@ -3571,27 +3614,104 @@ final class GitRepository {
   }
 
   Future<({List<String> pathsToStage, List<String> pathsToRemove})>
+      _collectAddTargetsForPathspec(
+    String pathspec,
+    GitIndex index, {
+    required bool includeIgnored,
+  }) async {
+    if (!_hasPathspecWildcards(pathspec)) {
+      final normalizedPath = _normalizeRelativeWorkTreePath(pathspec);
+      return _collectAddTargets(
+        normalizedPath,
+        index,
+        includeIgnored: includeIgnored,
+      );
+    }
+
+    final trackedPaths = {
+      for (final entry in index.entries)
+        if (entry.stage == 0) entry.path,
+    };
+    final workTreePaths = await _listWorkTreeFilesInDirectory('.');
+    final candidatePaths = <String>{
+      ...trackedPaths,
+      ...workTreePaths,
+    }.toList()
+      ..sort();
+
+    final pathsToStage = <String>{};
+    final pathsToRemove = <String>{};
+    for (final path in candidatePaths) {
+      if (!_pathMatchesPathspec(path, pathspec)) {
+        continue;
+      }
+      if (!includeIgnored && !trackedPaths.contains(path)) {
+        final ignoreMatches = await checkIgnore([path]);
+        if (ignoreMatches.isNotEmpty) {
+          continue;
+        }
+      }
+      final targets = await _collectAddTargets(
+        path,
+        index,
+        includeIgnored: includeIgnored,
+      );
+      pathsToStage.addAll(targets.pathsToStage);
+      pathsToRemove.addAll(targets.pathsToRemove);
+    }
+
+    return (
+      pathsToStage: pathsToStage.toList()..sort(),
+      pathsToRemove: pathsToRemove.toList()..sort(),
+    );
+  }
+
+  Future<({List<String> pathsToStage, List<String> pathsToRemove})>
       _collectAddTargets(
     String relativePath,
-    GitIndex index,
-  ) async {
+    GitIndex index, {
+    required bool includeIgnored,
+  }) async {
     final normalizedPath = _normalizeRelativeWorkTreePath(relativePath);
     final absolutePath = resolveWorkTreePath(normalizedPath);
     final entityType = await FileSystemEntity.type(
       absolutePath,
       followLinks: false,
     );
+    final trackedPaths = {
+      for (final entry in index.entries)
+        if (entry.stage == 0) entry.path,
+    };
 
     switch (entityType) {
       case FileSystemEntityType.file:
       case FileSystemEntityType.link:
+        if (!includeIgnored && !trackedPaths.contains(normalizedPath)) {
+          final ignoreMatches = await checkIgnore([normalizedPath]);
+          if (ignoreMatches.isNotEmpty) {
+            return (
+              pathsToStage: const <String>[],
+              pathsToRemove: const <String>[],
+            );
+          }
+        }
         return (
           pathsToStage: [normalizedPath],
           pathsToRemove: const <String>[],
         );
       case FileSystemEntityType.directory:
-        final pathsToStage =
+        final workTreePaths =
             await _listWorkTreeFilesInDirectory(normalizedPath);
+        final pathsToStage = <String>[];
+        for (final path in workTreePaths) {
+          if (!includeIgnored && !trackedPaths.contains(path)) {
+            final ignoreMatches = await checkIgnore([path]);
+            if (ignoreMatches.isNotEmpty) {
+              continue;
+            }
+          }
+          pathsToStage.add(path);
+        }
         final pathsToRemove = <String>[];
         for (final entry in index.entries) {
           if (!_pathEqualsOrWithin(entry.path, normalizedPath)) {
@@ -3605,7 +3725,7 @@ final class GitRepository {
             pathsToRemove.add(entry.path);
           }
         }
-        if (pathsToStage.isEmpty && pathsToRemove.isEmpty) {
+        if (workTreePaths.isEmpty && pathsToRemove.isEmpty) {
           throw ArgumentError.value(
             relativePath,
             'relativePath',
@@ -3686,7 +3806,7 @@ final class GitRepository {
       GitFileStatus.added || GitFileStatus.untracked => GitDiffChangeType.added,
       GitFileStatus.modified => GitDiffChangeType.modified,
       GitFileStatus.deleted => GitDiffChangeType.deleted,
-      GitFileStatus.unchanged => null,
+      GitFileStatus.unchanged || GitFileStatus.ignored => null,
     };
   }
 
@@ -3711,10 +3831,102 @@ final class GitRepository {
     if (pathComparison != 0) {
       return pathComparison;
     }
+    if (left.ignored != right.ignored) {
+      return left.ignored ? 1 : -1;
+    }
     if (left.untracked != right.untracked) {
       return left.untracked ? 1 : -1;
     }
     return left.stage - right.stage;
+  }
+
+  static List<String> _filterPathsByPathspecs(
+    List<String> paths,
+    Iterable<String>? pathspecs,
+  ) {
+    if (pathspecs == null) {
+      return paths;
+    }
+    final normalizedPathspecs = pathspecs
+        .map((pathspec) => pathspec.trim())
+        .where((pathspec) => pathspec.isNotEmpty)
+        .toList();
+    if (normalizedPathspecs.isEmpty) {
+      return paths;
+    }
+    return [
+      for (final path in paths)
+        if (_pathMatchesAnyPathspec(path, normalizedPathspecs)) path,
+    ];
+  }
+
+  static bool _pathMatchesAnyPathspec(
+    String path,
+    Iterable<String>? pathspecs,
+  ) {
+    if (pathspecs == null) {
+      return true;
+    }
+    final normalizedPathspecs = pathspecs
+        .map((pathspec) => pathspec.trim())
+        .where((pathspec) => pathspec.isNotEmpty);
+    if (normalizedPathspecs.isEmpty) {
+      return true;
+    }
+    return normalizedPathspecs.any(
+      (pathspec) => _pathMatchesPathspec(path, pathspec),
+    );
+  }
+
+  static bool _pathMatchesPathspec(String path, String pathspec) {
+    final normalizedPathspec = p.posix.joinAll(
+      p.split(
+        p.normalize(pathspec.trim()),
+      ),
+    );
+    if (!_hasPathspecWildcards(normalizedPathspec)) {
+      return _pathEqualsOrWithin(path, normalizedPathspec);
+    }
+
+    final basenameOnly = !normalizedPathspec.contains('/');
+    final matcher = _compilePathspecPattern(
+      normalizedPathspec,
+      basenameOnly: basenameOnly,
+    );
+    final matchTarget = basenameOnly ? p.posix.basename(path) : path;
+    return matcher.hasMatch(matchTarget);
+  }
+
+  static bool _hasPathspecWildcards(String value) {
+    return value.contains('*') || value.contains('?');
+  }
+
+  static RegExp _compilePathspecPattern(
+    String pattern, {
+    required bool basenameOnly,
+  }) {
+    final buffer = StringBuffer('^');
+    for (var index = 0; index < pattern.length; index++) {
+      final character = pattern[index];
+      if (character == '*') {
+        final isDoubleStar =
+            index + 1 < pattern.length && pattern[index + 1] == '*';
+        if (isDoubleStar) {
+          buffer.write('.*');
+          index++;
+        } else {
+          buffer.write(basenameOnly ? '.*' : '[^/]*');
+        }
+        continue;
+      }
+      if (character == '?') {
+        buffer.write(basenameOnly ? '.' : '[^/]');
+        continue;
+      }
+      buffer.write(RegExp.escape(character));
+    }
+    buffer.write(r'$');
+    return RegExp(buffer.toString());
   }
 
   Future<GitCommit> _readCommit(

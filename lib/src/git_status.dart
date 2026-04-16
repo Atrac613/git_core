@@ -4,6 +4,7 @@ enum GitFileStatus {
   modified,
   deleted,
   untracked,
+  ignored,
 }
 
 final class GitStatusEntry {
@@ -17,9 +18,12 @@ final class GitStatusEntry {
   final GitFileStatus indexStatus;
   final GitFileStatus workTreeStatus;
 
+  bool get isIgnored => workTreeStatus == GitFileStatus.ignored;
+
   bool get isStaged => indexStatus != GitFileStatus.unchanged;
 
-  bool get isUnstaged => workTreeStatus != GitFileStatus.unchanged;
+  bool get isUnstaged =>
+      workTreeStatus != GitFileStatus.unchanged && !isIgnored;
 
   bool get isUntracked => workTreeStatus == GitFileStatus.untracked;
 }
@@ -31,7 +35,10 @@ final class GitStatus {
 
   final List<GitStatusEntry> entries;
 
-  bool get isClean => entries.isEmpty;
+  bool get isClean => entries.every(
+        (entry) =>
+            entry.indexStatus == GitFileStatus.unchanged && entry.isIgnored,
+      );
 
   bool get hasStagedChanges => entries.any((entry) => entry.isStaged);
 
