@@ -18,7 +18,8 @@ read/write plus file-based ref storage, git index read/write, working tree
 staging helpers, staged tree writing, commit/tree parsing, packfile and pack
 index encoding/decoding, commit writing, delta application, thin-pack base
 resolution, and minimal porcelain-style `add(...)`, `commit(...)`, and
-`status(...)` flows rather than shelling out to the Git CLI.
+`status(...)` flows plus inspection helpers like `lsFiles(...)`,
+`revParse(...)`, and `show(...)` rather than shelling out to the Git CLI.
 
 ## Initial API
 
@@ -82,8 +83,8 @@ print(head.name);
   Build minimal `add(...)`, `commit(...)`, and status-style APIs on top of the
   plumbing layers without depending on the `git` CLI.
 - [ ] Everyday inspection commands
-  Expand beyond `status(...)` with `diff(...)`, `log(...)`, `lsFiles(...)`,
-  `checkIgnore(...)`, `revParse(...)`, `show(...)`, and `mergeBase(...)` on top
+  Expand beyond `status(...)`, `lsFiles(...)`, `revParse(...)`, and `show(...)`
+  with `diff(...)`, `log(...)`, `checkIgnore(...)`, and `mergeBase(...)` on top
   of the index, working tree, and commit plumbing.
 - [ ] Patch application and conflict reporting
   Add `apply(...)` support, starting with deterministic patch application and

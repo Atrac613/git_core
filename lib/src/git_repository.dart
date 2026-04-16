@@ -7,6 +7,7 @@ import 'git_commit.dart';
 import 'git_commit_codec.dart';
 import 'git_index.dart';
 import 'git_index_codec.dart';
+import 'git_ls_files.dart';
 import 'git_loose_object_codec.dart';
 import 'git_object.dart';
 import 'git_object_id.dart';
@@ -535,6 +536,138 @@ final class GitRepository {
     return GitStatus(entries: statusEntries);
   }
 
+  Future<List<GitLsFilesEntry>> lsFiles({
+    GitIndex? index,
+    bool includeUntracked = false,
+  }) async {
+    final effectiveIndex = index ?? await readIndex() ?? const GitIndex();
+    final entries = <GitLsFilesEntry>[
+      for (final entry in effectiveIndex.entries)
+        GitLsFilesEntry.tracked(
+          path: entry.path,
+          objectId: entry.objectId,
+          mode: entry.mode,
+          stage: entry.stage,
+        ),
+    ];
+
+    if (includeUntracked) {
+      if (bare) {
+        throw StateError('Bare repositories do not have a working tree.');
+      }
+
+      final trackedPaths = {
+        for (final entry in effectiveIndex.entries) entry.path,
+      };
+      final workTreePaths = await _listWorkTreeFilesInDirectory('.');
+      for (final path in workTreePaths) {
+        if (!trackedPaths.contains(path)) {
+          entries.add(GitLsFilesEntry.untracked(path));
+        }
+      }
+    }
+
+    entries.sort(_compareLsFilesEntries);
+    return entries;
+  }
+
+  Future<GitObjectId?> revParse(
+    String revision, {
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+  }) async {
+    final normalized = revision.trim();
+    if (normalized.isEmpty) {
+      throw ArgumentError.value(
+        revision,
+        'revision',
+        'Revision must not be empty.',
+      );
+    }
+
+    final operatorMatch = RegExp(r'[\^~]').firstMatch(normalized);
+    final baseSpec = operatorMatch == null
+        ? normalized
+        : normalized.substring(0, operatorMatch.start);
+    var objectId = await _resolveRevisionBase(baseSpec);
+    if (objectId == null || operatorMatch == null) {
+      return objectId;
+    }
+
+    var cursor = operatorMatch.start;
+    while (cursor < normalized.length) {
+      if (objectId == null) {
+        return null;
+      }
+      final operator = normalized[cursor];
+      cursor++;
+
+      final numberStart = cursor;
+      while (cursor < normalized.length &&
+          normalized.codeUnitAt(cursor) >= 0x30 &&
+          normalized.codeUnitAt(cursor) <= 0x39) {
+        cursor++;
+      }
+
+      final rawCount = normalized.substring(numberStart, cursor);
+      switch (operator) {
+        case '^':
+          final parentNumber = rawCount.isEmpty ? 1 : int.parse(rawCount);
+          if (parentNumber == 0) {
+            continue;
+          }
+          objectId = await _resolveCommitParent(
+            objectId,
+            parentNumber,
+            codec: commitCodec,
+          );
+        case '~':
+          final generations = rawCount.isEmpty ? 1 : int.parse(rawCount);
+          for (var index = 0; index < generations; index++) {
+            if (objectId == null) {
+              return null;
+            }
+            objectId = await _resolveCommitParent(
+              objectId,
+              1,
+              codec: commitCodec,
+            );
+            if (objectId == null) {
+              return null;
+            }
+          }
+        default:
+          throw FormatException(
+            'Unsupported revision operator: $operator',
+            revision,
+          );
+      }
+
+      if (objectId == null) {
+        return null;
+      }
+    }
+
+    return objectId;
+  }
+
+  Future<GitObject?> show(
+    String revision, {
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitLooseObjectCodec codec = const GitLooseObjectCodec(),
+  }) async {
+    final objectId = await revParse(
+      revision,
+      commitCodec: commitCodec,
+    );
+    if (objectId == null) {
+      return null;
+    }
+    return readLooseObject(
+      objectId,
+      codec: codec,
+    );
+  }
+
   String resolveReferencePath(String referenceName) {
     final normalized = referenceName.trim();
     if (normalized.isEmpty) {
@@ -790,7 +923,21 @@ final class GitRepository {
     return prefix == '.' || path == prefix || path.startsWith('$prefix/');
   }
 
-  Future<GitObjectId> _readCommitTreeId(
+  static int _compareLsFilesEntries(
+    GitLsFilesEntry left,
+    GitLsFilesEntry right,
+  ) {
+    final pathComparison = left.path.compareTo(right.path);
+    if (pathComparison != 0) {
+      return pathComparison;
+    }
+    if (left.untracked != right.untracked) {
+      return left.untracked ? 1 : -1;
+    }
+    return left.stage - right.stage;
+  }
+
+  Future<GitCommit> _readCommit(
     GitObjectId commitId, {
     required GitCommitCodec codec,
   }) async {
@@ -798,7 +945,46 @@ final class GitRepository {
     if (commitObject == null || commitObject.type != GitObjectType.commit) {
       throw StateError('Missing commit object for $commitId.');
     }
-    return codec.decode(commitObject.bytes).tree;
+    return codec.decode(commitObject.bytes);
+  }
+
+  Future<GitObjectId> _readCommitTreeId(
+    GitObjectId commitId, {
+    required GitCommitCodec codec,
+  }) async {
+    return (await _readCommit(commitId, codec: codec)).tree;
+  }
+
+  Future<GitObjectId?> _resolveCommitParent(
+    GitObjectId commitId,
+    int parentNumber, {
+    required GitCommitCodec codec,
+  }) async {
+    final commit = await _readCommit(commitId, codec: codec);
+    if (parentNumber < 1 || parentNumber > commit.parents.length) {
+      return null;
+    }
+    return commit.parents[parentNumber - 1];
+  }
+
+  Future<GitObjectId?> _resolveRevisionBase(String baseSpec) async {
+    if (GitObjectId.isValidHex(baseSpec)) {
+      return GitObjectId.fromHex(baseSpec);
+    }
+
+    final directCandidates = [
+      baseSpec,
+      'refs/heads/$baseSpec',
+      'refs/tags/$baseSpec',
+      'refs/remotes/$baseSpec',
+    ];
+    for (final candidate in directCandidates) {
+      final objectId = await resolveReferenceObjectId(candidate);
+      if (objectId != null) {
+        return objectId;
+      }
+    }
+    return null;
   }
 
   Future<Map<String, _GitTreeSnapshotEntry>> _readReferenceTreeEntries(

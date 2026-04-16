@@ -1226,6 +1226,111 @@ void main() {
       );
     });
 
+    test('lists tracked and untracked files', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await Directory(p.join(fixture.workTree.path, 'lib')).create();
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await File(p.join(fixture.workTree.path, 'lib', 'main.dart'))
+          .writeAsString('void main() {}\n');
+      await File(p.join(fixture.workTree.path, 'notes.txt')).writeAsString(
+        'untracked\n',
+      );
+
+      await repository.add(['README.md', 'lib/main.dart']);
+      final entries = await repository.lsFiles(includeUntracked: true);
+
+      expect(
+        entries,
+        orderedEquals([
+          isA<GitLsFilesEntry>()
+              .having((entry) => entry.path, 'path', 'README.md')
+              .having((entry) => entry.tracked, 'tracked', isTrue)
+              .having((entry) => entry.untracked, 'untracked', isFalse),
+          isA<GitLsFilesEntry>()
+              .having((entry) => entry.path, 'path', 'lib/main.dart')
+              .having((entry) => entry.tracked, 'tracked', isTrue)
+              .having((entry) => entry.untracked, 'untracked', isFalse),
+          isA<GitLsFilesEntry>()
+              .having((entry) => entry.path, 'path', 'notes.txt')
+              .having((entry) => entry.tracked, 'tracked', isFalse)
+              .having((entry) => entry.untracked, 'untracked', isTrue),
+        ]),
+      );
+    });
+
+    test('resolves revisions and parent traversals', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      const author = GitCommitSignature(
+        name: 'Alice Example',
+        email: 'alice@example.com',
+        timestampSeconds: 1700000000,
+        timezoneOffset: '+0900',
+      );
+
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await repository.add(['README.md']);
+      final firstCommitId = await repository.commit(
+        author: author,
+        message: 'Initial commit\n',
+      );
+
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello world\n',
+      );
+      await repository.add(['README.md']);
+      final secondCommitId = await repository.commit(
+        author: const GitCommitSignature(
+          name: 'Alice Example',
+          email: 'alice@example.com',
+          timestampSeconds: 1700000100,
+          timezoneOffset: '+0900',
+        ),
+        message: 'Update README\n',
+      );
+
+      expect(await repository.revParse('HEAD'), secondCommitId);
+      expect(await repository.revParse('main'), secondCommitId);
+      expect(await repository.revParse('HEAD^'), firstCommitId);
+      expect(await repository.revParse('HEAD~1'), firstCommitId);
+      expect(await repository.revParse('HEAD~2'), isNull);
+    });
+
+    test('shows a resolved revision object', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await repository.add(['README.md']);
+      final commitId = await repository.commit(
+        author: const GitCommitSignature(
+          name: 'Alice Example',
+          email: 'alice@example.com',
+          timestampSeconds: 1700000000,
+          timezoneOffset: '+0900',
+        ),
+        message: 'Initial commit\n',
+      );
+
+      final object = await repository.show('HEAD');
+
+      expect(object, isNotNull);
+      expect(object!.id(), commitId);
+      expect(object.type, GitObjectType.commit);
+    });
+
     test('writes and reads a symbolic reference', () async {
       final fixture = await _createWorkTreeRepository();
       addTearDown(() => fixture.workTree.delete(recursive: true));

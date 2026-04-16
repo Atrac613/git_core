@@ -5,6 +5,7 @@ export 'src/git_delta_codec.dart';
 export 'src/git_hash_algorithm.dart';
 export 'src/git_index.dart';
 export 'src/git_index_codec.dart';
+export 'src/git_ls_files.dart';
 export 'src/git_loose_object_codec.dart';
 export 'src/git_object.dart';
 export 'src/git_object_id.dart';
