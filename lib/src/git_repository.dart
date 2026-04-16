@@ -21,8 +21,10 @@ import 'git_loose_object_codec.dart';
 import 'git_object.dart';
 import 'git_object_id.dart';
 import 'git_object_type.dart';
+import 'git_pull.dart';
 import 'git_reference.dart';
 import 'git_refspec.dart';
+import 'git_push.dart';
 import 'git_reset.dart';
 import 'git_remote.dart';
 import 'git_remote_reference.dart';
@@ -375,6 +377,7 @@ final class GitRepository {
 
   Future<GitFetchResult> fetch(
     String remoteName, {
+    Iterable<GitRefSpec>? refSpecs,
     bool dryRun = false,
     GitCommitCodec commitCodec = const GitCommitCodec(),
     GitTreeCodec? treeCodec,
@@ -389,7 +392,7 @@ final class GitRepository {
       configuredRemote.url,
     );
     final mappings = await _expandFetchRefSpecs(
-      configuredRemote.fetchRefSpecs,
+      refSpecs?.toList() ?? configuredRemote.fetchRefSpecs,
       remoteRepository,
     );
     final commitCache = <GitObjectId, GitCommit>{};
@@ -453,6 +456,242 @@ final class GitRepository {
       remoteName: normalizedRemoteName,
       remoteUrl: configuredRemote.url,
       references: fetchedReferences,
+      dryRun: dryRun,
+    );
+  }
+
+  Future<GitPushResult> push(
+    String remoteName, {
+    Iterable<GitRefSpec>? refSpecs,
+    bool dryRun = false,
+    bool force = false,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitTreeCodec? treeCodec,
+  }) async {
+    final normalizedRemoteName = _normalizeRemoteName(remoteName);
+    final configuredRemote = await remote(normalizedRemoteName);
+    if (configuredRemote == null) {
+      throw StateError('Remote is not configured: $normalizedRemoteName.');
+    }
+
+    final remoteRepository = await _openFilesystemRemoteRepository(
+      configuredRemote.url,
+    );
+    final mappings = await _expandPushRefSpecs(
+      remoteRepository,
+      refSpecs: refSpecs,
+      force: force,
+      commitCodec: commitCodec,
+    );
+    final commitCache = <GitObjectId, GitCommit>{};
+    final pushedReferences = <GitPushedReference>[];
+
+    for (final mapping in mappings) {
+      final previousObjectId = await remoteRepository.resolveReferenceObjectId(
+        mapping.destinationReferenceName,
+      );
+      final canFastForward = previousObjectId == null ||
+          previousObjectId == mapping.objectId ||
+          await _canFastForwardFetchedReference(
+            previousObjectId,
+            mapping.objectId,
+            remoteRepository: remoteRepository,
+            commitCodec: commitCodec,
+            cache: commitCache,
+          );
+      final forcedUpdate = previousObjectId != null &&
+          previousObjectId != mapping.objectId &&
+          !canFastForward;
+
+      late final GitPushReferenceStatus status;
+      var objectsPushed = 0;
+      if (previousObjectId == mapping.objectId) {
+        status = GitPushReferenceStatus.upToDate;
+      } else if (!mapping.force && forcedUpdate) {
+        status = GitPushReferenceStatus.rejected;
+      } else {
+        await _ensurePushDestinationSafe(
+          remoteRepository,
+          mapping.destinationReferenceName,
+        );
+        objectsPushed = await _copyReachableObjectsToRepository(
+          remoteRepository,
+          mapping.objectId,
+          dryRun: dryRun,
+          commitCodec: commitCodec,
+          treeCodec: treeCodec,
+        );
+        status = GitPushReferenceStatus.updated;
+        if (!dryRun) {
+          await remoteRepository.writeReference(
+            GitReference.direct(
+              mapping.destinationReferenceName,
+              mapping.objectId,
+            ),
+          );
+        }
+      }
+
+      pushedReferences.add(
+        GitPushedReference(
+          sourceReferenceName: mapping.sourceReferenceName,
+          destinationReferenceName: mapping.destinationReferenceName,
+          status: status,
+          objectId: mapping.objectId,
+          previousObjectId: previousObjectId,
+          forced: status == GitPushReferenceStatus.updated && forcedUpdate,
+          objectsPushed: objectsPushed,
+        ),
+      );
+    }
+
+    return GitPushResult(
+      remoteName: normalizedRemoteName,
+      remoteUrl: configuredRemote.url,
+      references: pushedReferences,
+      dryRun: dryRun,
+    );
+  }
+
+  Future<GitPullResult> pull(
+    String remoteName, {
+    bool dryRun = false,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitTreeCodec? treeCodec,
+  }) async {
+    if (bare) {
+      throw StateError('Bare repositories do not have a working tree.');
+    }
+
+    final headReference = await readReference('HEAD');
+    final localReferenceName = headReference?.targetReferenceName;
+    if (localReferenceName == null ||
+        !localReferenceName.startsWith('refs/heads/')) {
+      throw StateError('pull(...) requires HEAD to point to a local branch.');
+    }
+
+    final normalizedRemoteName = _normalizeRemoteName(remoteName);
+    final configuredRemote = await remote(normalizedRemoteName);
+    if (configuredRemote == null) {
+      throw StateError('Remote is not configured: $normalizedRemoteName.');
+    }
+
+    final branchName = _branchShortName(localReferenceName);
+    final remoteReferenceName = 'refs/heads/$branchName';
+    final remoteTrackingReferenceName =
+        'refs/remotes/$normalizedRemoteName/$branchName';
+    final remoteRepository = await _openFilesystemRemoteRepository(
+      configuredRemote.url,
+    );
+    final fetchResult = await fetch(
+      normalizedRemoteName,
+      refSpecs: [
+        GitRefSpec(
+          source: remoteReferenceName,
+          destination: remoteTrackingReferenceName,
+        ),
+      ],
+      dryRun: dryRun,
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+    if (fetchResult.references.isEmpty) {
+      throw StateError(
+        'Remote branch does not exist: '
+        '$normalizedRemoteName/${_branchShortName(localReferenceName)}.',
+      );
+    }
+
+    final fetchedReference = fetchResult.references.single;
+    final currentObjectId = await resolveReferenceObjectId(localReferenceName);
+    final targetObjectId = fetchedReference.objectId;
+    final commitCache = <GitObjectId, GitCommit>{};
+
+    late final GitPullStatus status;
+    if (fetchedReference.status == GitFetchReferenceStatus.rejected) {
+      status = GitPullStatus.rejected;
+    } else if (currentObjectId == targetObjectId) {
+      status = GitPullStatus.upToDate;
+    } else if (currentObjectId == null) {
+      status = GitPullStatus.updated;
+    } else {
+      final canFastForward = dryRun
+          ? await _canFastForwardFetchedReference(
+              currentObjectId,
+              targetObjectId,
+              remoteRepository: remoteRepository,
+              commitCodec: commitCodec,
+              cache: commitCache,
+            )
+          : await _isCommitAncestorOf(
+              currentObjectId,
+              targetObjectId,
+              codec: commitCodec,
+              cache: commitCache,
+            );
+      if (canFastForward) {
+        status = GitPullStatus.updated;
+      } else {
+        final remoteIsAncestor = dryRun
+            ? await _canFastForwardFetchedReference(
+                targetObjectId,
+                currentObjectId,
+                remoteRepository: remoteRepository,
+                commitCodec: commitCodec,
+                cache: commitCache,
+              )
+            : await _isCommitAncestorOf(
+                targetObjectId,
+                currentObjectId,
+                codec: commitCodec,
+                cache: commitCache,
+              );
+        status = remoteIsAncestor
+            ? GitPullStatus.localAhead
+            : GitPullStatus.divergent;
+      }
+    }
+
+    if (status == GitPullStatus.updated && !dryRun) {
+      final currentIndex = await readIndex() ??
+          GitIndex(
+            checksumAlgorithm: targetObjectId.algorithm,
+          );
+      final targetTreeEntries = await _readCommitTreeEntries(
+        targetObjectId,
+        commitCodec: commitCodec,
+        treeCodec: treeCodec,
+      );
+      await _ensureCheckoutSafe(
+        targetPaths: targetTreeEntries.keys.toSet(),
+        currentIndex: currentIndex,
+        commitCodec: commitCodec,
+        treeCodec: treeCodec,
+      );
+      await _writeCheckoutTreeEntries(
+        targetTreeEntries,
+        currentIndex: currentIndex,
+      );
+      await _writeIndexForTreeEntries(
+        targetTreeEntries,
+        algorithm: targetObjectId.algorithm,
+        currentIndex: currentIndex,
+      );
+      await writeReference(
+        GitReference.direct(localReferenceName, targetObjectId),
+      );
+    }
+
+    return GitPullResult(
+      remoteName: normalizedRemoteName,
+      remoteUrl: configuredRemote.url,
+      localReferenceName: localReferenceName,
+      remoteReferenceName: remoteReferenceName,
+      remoteTrackingReferenceName: remoteTrackingReferenceName,
+      status: status,
+      currentObjectId: currentObjectId,
+      targetObjectId: targetObjectId,
+      fetchResult: fetchResult,
       dryRun: dryRun,
     );
   }
@@ -2127,6 +2366,144 @@ final class GitRepository {
     return mappings;
   }
 
+  Future<List<_GitFetchMapping>> _expandPushRefSpecs(
+    GitRepository remoteRepository, {
+    Iterable<GitRefSpec>? refSpecs,
+    required bool force,
+    required GitCommitCodec commitCodec,
+  }) async {
+    final effectiveRefSpecs =
+        refSpecs?.toList() ?? await _defaultPushRefSpecs();
+    final mappings = <_GitFetchMapping>[];
+
+    for (final refSpec in effectiveRefSpecs) {
+      final source = refSpec.source;
+      if (source == null) {
+        throw UnsupportedError(
+          'Deleting remote refs through push refspecs is not yet supported.',
+        );
+      }
+      if (source.contains('*') ||
+          (refSpec.destination != null && refSpec.destination!.contains('*'))) {
+        throw UnsupportedError(
+          'Wildcard push refspecs are not yet supported.',
+        );
+      }
+
+      final resolvedSource = await _resolvePushSource(
+        source,
+        commitCodec: commitCodec,
+      );
+      final destinationReferenceName = refSpec.destination == null
+          ? resolvedSource.defaultDestinationReferenceName
+          : _normalizePushDestinationReferenceName(refSpec.destination!);
+      mappings.add(
+        _GitFetchMapping(
+          sourceReferenceName: resolvedSource.sourceReferenceName,
+          destinationReferenceName: destinationReferenceName,
+          objectId: resolvedSource.objectId,
+          force: force || refSpec.force,
+        ),
+      );
+    }
+
+    mappings.sort((left, right) {
+      final destinationComparison = left.destinationReferenceName.compareTo(
+        right.destinationReferenceName,
+      );
+      if (destinationComparison != 0) {
+        return destinationComparison;
+      }
+      return left.sourceReferenceName.compareTo(right.sourceReferenceName);
+    });
+    return mappings;
+  }
+
+  Future<List<GitRefSpec>> _defaultPushRefSpecs() async {
+    final headReference = await readReference('HEAD');
+    final sourceReferenceName = headReference?.targetReferenceName;
+    if (sourceReferenceName == null ||
+        !sourceReferenceName.startsWith('refs/heads/')) {
+      throw StateError(
+        'push(...) without refspecs requires HEAD to point to a local branch.',
+      );
+    }
+    return [
+      GitRefSpec(
+        source: sourceReferenceName,
+        destination: sourceReferenceName,
+      ),
+    ];
+  }
+
+  Future<
+      ({
+        String sourceReferenceName,
+        String defaultDestinationReferenceName,
+        GitObjectId objectId
+      })> _resolvePushSource(
+    String source, {
+    required GitCommitCodec commitCodec,
+  }) async {
+    final normalizedSource = source.trim();
+    if (normalizedSource.isEmpty) {
+      throw ArgumentError.value(
+          source, 'source', 'Push source must not be empty.');
+    }
+
+    final directCandidates = <String>[
+      normalizedSource,
+      if (!normalizedSource.startsWith('refs/')) 'refs/heads/$normalizedSource',
+      if (!normalizedSource.startsWith('refs/')) 'refs/tags/$normalizedSource',
+    ];
+    for (final candidate in directCandidates) {
+      final objectId = await resolveReferenceObjectId(candidate);
+      if (objectId != null) {
+        return (
+          sourceReferenceName: candidate,
+          defaultDestinationReferenceName: candidate,
+          objectId: objectId,
+        );
+      }
+    }
+
+    final objectId = await revParse(
+      normalizedSource,
+      commitCodec: commitCodec,
+    );
+    if (objectId == null) {
+      throw StateError('Could not resolve push source: $source.');
+    }
+
+    if (normalizedSource == 'HEAD') {
+      final headReference = await readReference('HEAD');
+      final targetReferenceName = headReference?.targetReferenceName;
+      if (targetReferenceName != null) {
+        return (
+          sourceReferenceName: normalizedSource,
+          defaultDestinationReferenceName: targetReferenceName,
+          objectId: objectId,
+        );
+      }
+    }
+
+    throw StateError(
+      'Push source $source requires an explicit destination reference.',
+    );
+  }
+
+  static String _normalizePushDestinationReferenceName(String destination) {
+    final trimmed = destination.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError.value(
+        destination,
+        'destination',
+        'Push destination must not be empty.',
+      );
+    }
+    return trimmed.startsWith('refs/') ? trimmed : 'refs/heads/$trimmed';
+  }
+
   Future<List<String>> _listReferenceNamesUnder(
       String baseReferenceName) async {
     final referenceDirectory =
@@ -2194,6 +2571,76 @@ final class GitRepository {
 
     return '${pattern.substring(0, wildcardIndex)}$wildcardValue'
         '${pattern.substring(wildcardIndex + 1)}';
+  }
+
+  Future<int> _copyReachableObjectsToRepository(
+    GitRepository destinationRepository,
+    GitObjectId rootObjectId, {
+    bool dryRun = false,
+    required GitCommitCodec commitCodec,
+    GitTreeCodec? treeCodec,
+  }) async {
+    final queue = <GitObjectId>[rootObjectId];
+    final visited = <GitObjectId>{};
+    var copiedObjects = 0;
+
+    while (queue.isNotEmpty) {
+      final objectId = queue.removeLast();
+      if (!visited.add(objectId)) {
+        continue;
+      }
+
+      final sourceObject = await readLooseObject(objectId);
+      if (sourceObject == null) {
+        throw StateError('Local repository is missing loose object $objectId.');
+      }
+      final destinationObject =
+          await destinationRepository.readLooseObject(objectId);
+      if (destinationObject == null) {
+        copiedObjects++;
+        if (!dryRun) {
+          await destinationRepository.writeLooseObject(
+            sourceObject,
+            algorithm: objectId.algorithm,
+          );
+        }
+      }
+
+      switch (sourceObject.type) {
+        case GitObjectType.blob:
+          break;
+        case GitObjectType.commit:
+          final commit = commitCodec.decode(sourceObject.bytes);
+          queue.add(commit.tree);
+          queue.addAll(commit.parents);
+        case GitObjectType.tree:
+          final effectiveTreeCodec = treeCodec?.algorithm == objectId.algorithm
+              ? treeCodec!
+              : GitTreeCodec(algorithm: objectId.algorithm);
+          final entries = effectiveTreeCodec.decode(sourceObject.bytes);
+          queue.addAll(entries.map((entry) => entry.objectId));
+        case GitObjectType.tag:
+          queue.add(_readTagTargetObjectId(sourceObject.bytes));
+      }
+    }
+
+    return copiedObjects;
+  }
+
+  Future<void> _ensurePushDestinationSafe(
+    GitRepository remoteRepository,
+    String destinationReferenceName,
+  ) async {
+    if (remoteRepository.bare) {
+      return;
+    }
+
+    final headReference = await remoteRepository.readReference('HEAD');
+    if (headReference?.targetReferenceName == destinationReferenceName) {
+      throw StateError(
+        'Cannot push to the checked out branch of a non-bare remote repository.',
+      );
+    }
   }
 
   Future<int> _copyReachableObjectsFromRepository(

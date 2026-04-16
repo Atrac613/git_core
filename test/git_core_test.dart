@@ -2730,6 +2730,418 @@ void main() {
       expect(await localRepository.readLooseObject(commitId), isNull);
     });
 
+    test('pushes the current branch to a configured bare filesystem remote',
+        () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      final remoteRepository = remoteFixture.repository;
+      await File(p.join(localFixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await localRepository.add(['README.md']);
+      final commitId = await localRepository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+
+      final firstPush = await localRepository.push('origin');
+      final secondPush = await localRepository.push('origin');
+
+      expect(firstPush.references, hasLength(1));
+      expect(
+        firstPush.references.single.destinationReferenceName,
+        'refs/heads/main',
+      );
+      expect(
+        firstPush.references.single.status,
+        GitPushReferenceStatus.updated,
+      );
+      expect(firstPush.objectsPushed, greaterThan(0));
+      expect(
+        await remoteRepository.resolveReferenceObjectId('refs/heads/main'),
+        commitId,
+      );
+      expect(
+        (await remoteRepository.readLooseObject(commitId))?.type,
+        GitObjectType.commit,
+      );
+      expect(
+        secondPush.references.single.status,
+        GitPushReferenceStatus.upToDate,
+      );
+      expect(secondPush.objectsPushed, 0);
+    });
+
+    test('supports dry-run pushes without writing refs or objects', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      final remoteRepository = remoteFixture.repository;
+      await File(p.join(localFixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await localRepository.add(['README.md']);
+      final commitId = await localRepository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+
+      final result = await localRepository.push(
+        'origin',
+        dryRun: true,
+      );
+
+      expect(result.dryRun, isTrue);
+      expect(result.references.single.status, GitPushReferenceStatus.updated);
+      expect(result.objectsPushed, greaterThan(0));
+      expect(await remoteRepository.resolveReferenceObjectId('refs/heads/main'),
+          isNull);
+      expect(await remoteRepository.readLooseObject(commitId), isNull);
+    });
+
+    test('rejects non-fast-forward pushes unless forced', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      final otherFixture = await _createWorkTreeRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+      addTearDown(() => otherFixture.workTree.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      final remoteRepository = remoteFixture.repository;
+      final otherRepository = otherFixture.repository;
+      final localReadme = File(p.join(localFixture.workTree.path, 'README.md'));
+      final otherReadme = File(p.join(otherFixture.workTree.path, 'README.md'));
+
+      await localReadme.writeAsString('base\n');
+      await localRepository.add(['README.md']);
+      final baseCommitId = await localRepository.commit(
+        author: _signature(1700000000),
+        message: 'Base commit\n',
+      );
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+      await otherRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+
+      await localRepository.push('origin');
+
+      await otherRepository.fetch('origin');
+      await otherRepository.checkout(
+        'main',
+        create: true,
+        startPoint: 'refs/remotes/origin/main',
+        force: true,
+      );
+      await otherReadme.writeAsString('remote change\n');
+      await otherRepository.add(['README.md']);
+      final remoteCommitId = await otherRepository.commit(
+        author: _signature(1700000100),
+        message: 'Remote change\n',
+      );
+      await otherRepository.push('origin');
+
+      await localReadme.writeAsString('local change\n');
+      await localRepository.add(['README.md']);
+      final localCommitId = await localRepository.commit(
+        author: _signature(1700000200),
+        message: 'Local change\n',
+      );
+
+      final rejectedPush = await localRepository.push('origin');
+      final rejectedRemoteHead =
+          await remoteRepository.resolveReferenceObjectId(
+        'refs/heads/main',
+      );
+      final forcedPush = await localRepository.push(
+        'origin',
+        force: true,
+      );
+
+      expect(baseCommitId, isNot(remoteCommitId));
+      expect(rejectedPush.references.single.status,
+          GitPushReferenceStatus.rejected);
+      expect(rejectedRemoteHead, remoteCommitId);
+      expect(
+          forcedPush.references.single.status, GitPushReferenceStatus.updated);
+      expect(forcedPush.references.single.forced, isTrue);
+      expect(
+        await remoteRepository.resolveReferenceObjectId('refs/heads/main'),
+        localCommitId,
+      );
+    });
+
+    test('pull fast-forwards the current branch and updates the work tree',
+        () async {
+      final sourceFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      final localFixture = await _createWorkTreeRepository();
+      addTearDown(() => sourceFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+
+      final sourceRepository = sourceFixture.repository;
+      final localRepository = localFixture.repository;
+      final sourceReadme =
+          File(p.join(sourceFixture.workTree.path, 'README.md'));
+      final localReadme = File(p.join(localFixture.workTree.path, 'README.md'));
+
+      await sourceRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+
+      await sourceReadme.writeAsString('base\n');
+      await sourceRepository.add(['README.md']);
+      await sourceRepository.commit(
+        author: _signature(1700000000),
+        message: 'Base commit\n',
+      );
+      await sourceRepository.push('origin');
+      await localRepository.pull('origin');
+
+      await sourceReadme.writeAsString('remote update\n');
+      await sourceRepository.add(['README.md']);
+      final remoteCommitId = await sourceRepository.commit(
+        author: _signature(1700000100),
+        message: 'Remote update\n',
+      );
+      await sourceRepository.push('origin');
+
+      final result = await localRepository.pull('origin');
+
+      expect(result.status, GitPullStatus.updated);
+      expect(result.currentObjectId, isNotNull);
+      expect(result.targetObjectId, remoteCommitId);
+      expect(
+        await localRepository.resolveReferenceObjectId('refs/heads/main'),
+        remoteCommitId,
+      );
+      expect(
+        await localRepository
+            .resolveReferenceObjectId('refs/remotes/origin/main'),
+        remoteCommitId,
+      );
+      expect(await localReadme.readAsString(), 'remote update\n');
+    });
+
+    test('supports dry-run pulls without writing refs, objects, or work tree',
+        () async {
+      final sourceFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      final localFixture = await _createWorkTreeRepository();
+      addTearDown(() => sourceFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+
+      final sourceRepository = sourceFixture.repository;
+      final localRepository = localFixture.repository;
+      final sourceReadme =
+          File(p.join(sourceFixture.workTree.path, 'README.md'));
+
+      await sourceRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+
+      await sourceReadme.writeAsString('base\n');
+      await sourceRepository.add(['README.md']);
+      final remoteCommitId = await sourceRepository.commit(
+        author: _signature(1700000000),
+        message: 'Base commit\n',
+      );
+      await sourceRepository.push('origin');
+
+      final result = await localRepository.pull(
+        'origin',
+        dryRun: true,
+      );
+
+      expect(result.dryRun, isTrue);
+      expect(result.status, GitPullStatus.updated);
+      expect(result.currentObjectId, isNull);
+      expect(result.targetObjectId, remoteCommitId);
+      expect(
+        await localRepository.resolveReferenceObjectId('refs/heads/main'),
+        isNull,
+      );
+      expect(await localRepository.remoteReferences('origin'), isEmpty);
+      expect(await localRepository.readLooseObject(remoteCommitId), isNull);
+      expect(
+        await File(p.join(localFixture.workTree.path, 'README.md')).exists(),
+        isFalse,
+      );
+    });
+
+    test('reports local-ahead pulls without integrating', () async {
+      final sourceFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      final localFixture = await _createWorkTreeRepository();
+      addTearDown(() => sourceFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+
+      final sourceRepository = sourceFixture.repository;
+      final localRepository = localFixture.repository;
+      final sourceReadme =
+          File(p.join(sourceFixture.workTree.path, 'README.md'));
+      final localReadme = File(p.join(localFixture.workTree.path, 'README.md'));
+
+      await sourceRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+
+      await sourceReadme.writeAsString('base\n');
+      await sourceRepository.add(['README.md']);
+      final baseCommitId = await sourceRepository.commit(
+        author: _signature(1700000000),
+        message: 'Base commit\n',
+      );
+      await sourceRepository.push('origin');
+      await localRepository.pull('origin');
+
+      await localReadme.writeAsString('local only\n');
+      await localRepository.add(['README.md']);
+      final localCommitId = await localRepository.commit(
+        author: _signature(1700000100),
+        message: 'Local only\n',
+      );
+
+      final result = await localRepository.pull('origin');
+
+      expect(result.status, GitPullStatus.localAhead);
+      expect(result.currentObjectId, localCommitId);
+      expect(result.targetObjectId, baseCommitId);
+      expect(
+        await localRepository.resolveReferenceObjectId('refs/heads/main'),
+        localCommitId,
+      );
+      expect(await localReadme.readAsString(), 'local only\n');
+    });
+
+    test('reports divergent pulls without integrating', () async {
+      final sourceFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      final localFixture = await _createWorkTreeRepository();
+      addTearDown(() => sourceFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+
+      final sourceRepository = sourceFixture.repository;
+      final localRepository = localFixture.repository;
+      final sourceReadme =
+          File(p.join(sourceFixture.workTree.path, 'README.md'));
+      final localReadme = File(p.join(localFixture.workTree.path, 'README.md'));
+
+      await sourceRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+
+      await sourceReadme.writeAsString('base\n');
+      await sourceRepository.add(['README.md']);
+      await sourceRepository.commit(
+        author: _signature(1700000000),
+        message: 'Base commit\n',
+      );
+      await sourceRepository.push('origin');
+      await localRepository.pull('origin');
+
+      await sourceReadme.writeAsString('remote only\n');
+      await sourceRepository.add(['README.md']);
+      final remoteCommitId = await sourceRepository.commit(
+        author: _signature(1700000100),
+        message: 'Remote only\n',
+      );
+      await sourceRepository.push('origin');
+
+      await localReadme.writeAsString('local only\n');
+      await localRepository.add(['README.md']);
+      final localCommitId = await localRepository.commit(
+        author: _signature(1700000200),
+        message: 'Local only\n',
+      );
+
+      final result = await localRepository.pull('origin');
+
+      expect(result.status, GitPullStatus.divergent);
+      expect(result.currentObjectId, localCommitId);
+      expect(result.targetObjectId, remoteCommitId);
+      expect(
+        await localRepository.resolveReferenceObjectId('refs/heads/main'),
+        localCommitId,
+      );
+      expect(
+        await localRepository
+            .resolveReferenceObjectId('refs/remotes/origin/main'),
+        remoteCommitId,
+      );
+      expect(await localReadme.readAsString(), 'local only\n');
+    });
+
     test('creates a linked worktree with a new branch', () async {
       final rootDirectory = await Directory.systemTemp.createTemp(
         'git_core_worktree_add_',
@@ -2895,6 +3307,18 @@ Future<({GitRepository repository, Directory workTree})>
   return (
     repository: GitRepository.workTree(tempDirectory.path),
     workTree: tempDirectory,
+  );
+}
+
+Future<({GitRepository repository, Directory directory})>
+    _createBareRepository() async {
+  final tempDirectory = await Directory.systemTemp.createTemp(
+    'git_core_bare_repo_fixture_',
+  );
+  await _createRepositoryLayout(tempDirectory.path);
+  return (
+    repository: GitRepository.bare(tempDirectory.path),
+    directory: tempDirectory,
   );
 }
 

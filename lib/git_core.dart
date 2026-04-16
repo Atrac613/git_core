@@ -23,6 +23,8 @@ export 'src/git_pack_codec.dart';
 export 'src/git_pack_index.dart';
 export 'src/git_pack_index_codec.dart';
 export 'src/git_pack_resolver.dart';
+export 'src/git_pull.dart';
+export 'src/git_push.dart';
 export 'src/git_reference.dart';
 export 'src/git_repository.dart';
 export 'src/git_refspec.dart';
