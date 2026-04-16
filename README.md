@@ -28,7 +28,8 @@ parsing/encoding through `GitDiffCodec` plus focused `branch(...)`,
 with dry-run operation results plus remote configuration and remote-tracking ref
 helpers, plus filesystem-remote `fetch(...)` / `push(...)` / fast-forward
 `pull(...)` plumbing plus basic filesystem `clone(...)` and text-oriented
-`merge(...)`, rather than shelling out to the Git CLI.
+`merge(...)`, including pack-backed repository object reads, rather than
+shelling out to the Git CLI.
 
 ## Initial API
 

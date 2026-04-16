@@ -23,6 +23,9 @@ import 'git_merge.dart';
 import 'git_object.dart';
 import 'git_object_id.dart';
 import 'git_object_type.dart';
+import 'git_pack_codec.dart';
+import 'git_pack_index_codec.dart';
+import 'git_pack_resolver.dart';
 import 'git_pull.dart';
 import 'git_reference.dart';
 import 'git_refspec.dart';
@@ -233,6 +236,23 @@ final class GitRepository {
     return codec.decode(rawBytes);
   }
 
+  Future<GitObject?> readObject(
+    GitObjectId objectId, {
+    GitLooseObjectCodec looseCodec = const GitLooseObjectCodec(),
+    GitPackCodec? packCodec,
+    GitPackIndexCodec? packIndexCodec,
+    GitPackResolver? packResolver,
+  }) {
+    return _readObjectInternal(
+      objectId,
+      looseCodec: looseCodec,
+      packCodec: packCodec,
+      packIndexCodec: packIndexCodec,
+      packResolver: packResolver,
+      activePackPaths: const <String>{},
+    );
+  }
+
   Future<GitObjectId> writeLooseObject(
     GitObject object, {
     GitHashAlgorithm algorithm = GitHashAlgorithm.sha1,
@@ -249,6 +269,91 @@ final class GitRepository {
     final compressedBytes = zlib.encode(rawBytes);
     await objectFile.writeAsBytes(compressedBytes, flush: true);
     return objectId;
+  }
+
+  Future<GitObject?> _readObjectInternal(
+    GitObjectId objectId, {
+    required GitLooseObjectCodec looseCodec,
+    GitPackCodec? packCodec,
+    GitPackIndexCodec? packIndexCodec,
+    GitPackResolver? packResolver,
+    required Set<String> activePackPaths,
+  }) async {
+    final looseObject = await readLooseObject(
+      objectId,
+      codec: looseCodec,
+    );
+    if (looseObject != null) {
+      return looseObject;
+    }
+
+    final packDirectory = Directory(p.join(objectDirectoryPath, 'pack'));
+    if (!await packDirectory.exists()) {
+      return null;
+    }
+
+    final effectivePackCodec =
+        packCodec?.checksumAlgorithm == objectId.algorithm
+            ? packCodec!
+            : GitPackCodec(checksumAlgorithm: objectId.algorithm);
+    final effectivePackIndexCodec =
+        packIndexCodec?.checksumAlgorithm == objectId.algorithm
+            ? packIndexCodec!
+            : GitPackIndexCodec(checksumAlgorithm: objectId.algorithm);
+    final effectivePackResolver =
+        packResolver?.objectIdAlgorithm == objectId.algorithm
+            ? packResolver!
+            : GitPackResolver(objectIdAlgorithm: objectId.algorithm);
+    final indexFiles = await packDirectory
+        .list(followLinks: false)
+        .where((entity) => entity is File && entity.path.endsWith('.idx'))
+        .cast<File>()
+        .toList()
+      ..sort((left, right) => left.path.compareTo(right.path));
+
+    for (final indexFile in indexFiles) {
+      final packPath = p.setExtension(indexFile.path, '.pack');
+      if (activePackPaths.contains(packPath)) {
+        continue;
+      }
+
+      final index = effectivePackIndexCodec.decode(
+        await indexFile.readAsBytes(),
+      );
+      if (index.entryForObjectId(objectId) == null) {
+        continue;
+      }
+
+      final packFile = File(packPath);
+      if (!await packFile.exists()) {
+        continue;
+      }
+
+      final pack = effectivePackCodec.decode(
+        await packFile.readAsBytes(),
+      );
+      final resolvedEntries = await effectivePackResolver.resolve(
+        pack,
+        externalBaseResolver: (baseObjectId) => _readObjectInternal(
+          baseObjectId,
+          looseCodec: looseCodec,
+          packCodec: effectivePackCodec,
+          packIndexCodec: effectivePackIndexCodec,
+          packResolver: effectivePackResolver,
+          activePackPaths: {
+            ...activePackPaths,
+            packPath,
+          },
+        ),
+      );
+      for (final resolvedEntry in resolvedEntries) {
+        if (resolvedEntry.objectId == objectId) {
+          return resolvedEntry.object;
+        }
+      }
+    }
+
+    return null;
   }
 
   Future<GitReference?> readReference(String referenceName) async {
@@ -1265,9 +1370,9 @@ final class GitRepository {
     if (objectId == null) {
       return null;
     }
-    return readLooseObject(
+    return readObject(
       objectId,
-      codec: codec,
+      looseCodec: codec,
     );
   }
 
@@ -2949,12 +3054,12 @@ final class GitRepository {
         continue;
       }
 
-      final sourceObject = await readLooseObject(objectId);
+      final sourceObject = await readObject(objectId);
       if (sourceObject == null) {
         throw StateError('Local repository is missing loose object $objectId.');
       }
       final destinationObject =
-          await destinationRepository.readLooseObject(objectId);
+          await destinationRepository.readObject(objectId);
       if (destinationObject == null) {
         copiedObjects++;
         if (!dryRun) {
@@ -3019,8 +3124,8 @@ final class GitRepository {
         continue;
       }
 
-      final localObject = await readLooseObject(objectId);
-      final remoteObject = await remoteRepository.readLooseObject(objectId);
+      final localObject = await readObject(objectId);
+      final remoteObject = await remoteRepository.readObject(objectId);
       if (remoteObject == null) {
         throw StateError('Remote is missing loose object $objectId.');
       }
@@ -3062,11 +3167,11 @@ final class GitRepository {
     required GitCommitCodec commitCodec,
     required Map<GitObjectId, GitCommit> cache,
   }) async {
-    final currentObject = await _readLooseObjectFromRepositories(
+    final currentObject = await _readObjectFromRepositories(
       currentObjectId,
       remoteRepository,
     );
-    final nextObject = await _readLooseObjectFromRepositories(
+    final nextObject = await _readObjectFromRepositories(
       nextObjectId,
       remoteRepository,
     );
@@ -3086,12 +3191,12 @@ final class GitRepository {
     );
   }
 
-  Future<GitObject?> _readLooseObjectFromRepositories(
+  Future<GitObject?> _readObjectFromRepositories(
     GitObjectId objectId,
     GitRepository remoteRepository,
   ) async {
-    return await readLooseObject(objectId) ??
-        await remoteRepository.readLooseObject(objectId);
+    return await readObject(objectId) ??
+        await remoteRepository.readObject(objectId);
   }
 
   static GitObjectId _readTagTargetObjectId(List<int> bytes) {
@@ -3514,7 +3619,7 @@ final class GitRepository {
     GitObjectId commitId, {
     required GitCommitCodec codec,
   }) async {
-    final commitObject = await readLooseObject(commitId);
+    final commitObject = await readObject(commitId);
     if (commitObject == null || commitObject.type != GitObjectType.commit) {
       throw StateError('Missing commit object for $commitId.');
     }
@@ -4272,7 +4377,7 @@ final class GitRepository {
   }
 
   Future<List<int>> _readBlobObjectBytes(GitObjectId objectId) async {
-    final object = await readLooseObject(objectId);
+    final object = await readObject(objectId);
     if (object == null || object.type != GitObjectType.blob) {
       throw StateError('Missing blob object for $objectId.');
     }
@@ -4418,7 +4523,7 @@ final class GitRepository {
       return cachedCommit;
     }
 
-    final object = await _readLooseObjectFromRepositories(
+    final object = await _readObjectFromRepositories(
       commitId,
       remoteRepository,
     );
@@ -5064,7 +5169,7 @@ final class GitRepository {
     required GitTreeCodec codec,
     String prefix = '',
   }) async {
-    final treeObject = await readLooseObject(treeId);
+    final treeObject = await readObject(treeId);
     if (treeObject == null || treeObject.type != GitObjectType.tree) {
       throw StateError('Missing tree object for $treeId.');
     }

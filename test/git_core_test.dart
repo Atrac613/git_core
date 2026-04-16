@@ -942,6 +942,24 @@ void main() {
       expect(restored, isNull);
     });
 
+    test('reads packed objects from a repository', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final object = GitObject.blob('hello'.codeUnits);
+      final objectId = await repository.writeLooseObject(object);
+
+      await _packRepositoryObjects(repository, [objectId]);
+
+      expect(await repository.readLooseObject(objectId), isNull);
+      final restored = await repository.readObject(objectId);
+
+      expect(restored, isNotNull);
+      expect(restored!.type, GitObjectType.blob);
+      expect(restored.bytes, orderedEquals('hello'.codeUnits));
+    });
+
     test('writes and reads a direct reference', () async {
       final fixture = await _createWorkTreeRepository();
       addTearDown(() => fixture.workTree.delete(recursive: true));
@@ -2730,6 +2748,61 @@ void main() {
       expect(await localRepository.readLooseObject(commitId), isNull);
     });
 
+    test('fetches packed objects from a configured filesystem remote',
+        () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createWorkTreeRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.workTree.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      final remoteRepository = remoteFixture.repository;
+      final remoteReadme =
+          File(p.join(remoteFixture.workTree.path, 'README.md'));
+
+      await remoteReadme.writeAsString('packed\n');
+      await remoteRepository.add(['README.md']);
+      final commitId = await remoteRepository.commit(
+        author: _signature(1700000000),
+        message: 'Packed commit\n',
+      );
+      final commit = const GitCommitCodec().decode(
+        (await remoteRepository.readLooseObject(commitId))!.bytes,
+      );
+      final treeEntries = const GitTreeCodec().decode(
+        (await remoteRepository.readLooseObject(commit.tree))!.bytes,
+      );
+      await _packRepositoryObjects(
+        remoteRepository,
+        [
+          treeEntries.single.objectId,
+          commit.tree,
+          commitId,
+        ],
+      );
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.workTree.path,
+        ),
+      );
+
+      final result = await localRepository.fetch('origin');
+
+      expect(result.references, hasLength(1));
+      expect(result.references.single.status, GitFetchReferenceStatus.updated);
+      expect(
+        await localRepository
+            .resolveReferenceObjectId('refs/remotes/origin/main'),
+        commitId,
+      );
+      expect(
+        (await localRepository.readObject(commitId))?.type,
+        GitObjectType.commit,
+      );
+    });
+
     test('pushes the current branch to a configured bare filesystem remote',
         () async {
       final localFixture = await _createWorkTreeRepository();
@@ -3654,6 +3727,52 @@ Future<void> _createRepositoryLayout(String gitDirectoryPath) async {
   await File(p.join(gitDirectory.path, 'HEAD')).writeAsString(
     'ref: refs/heads/main\n',
   );
+}
+
+Future<void> _packRepositoryObjects(
+  GitRepository repository,
+  List<GitObjectId> objectIds,
+) async {
+  final objects = <GitObject>[];
+  for (final objectId in objectIds) {
+    final object = await repository.readLooseObject(objectId);
+    if (object == null) {
+      throw StateError('Missing loose object for packing: $objectId.');
+    }
+    objects.add(object);
+  }
+
+  final packBytes = const GitPackCodec().encode(
+    GitPack(
+      entries: [
+        for (final object in objects) GitPackObjectEntry(object),
+      ],
+    ),
+  );
+  final index = const GitPackIndexCodec().build(
+    packBytes,
+    objectIdsInPackOrder: objectIds,
+  );
+  final packDirectory = await Directory(
+    p.join(repository.objectDirectoryPath, 'pack'),
+  ).create(recursive: true);
+  final packBaseName = 'pack-${index.packChecksum!.hex}';
+  await File(p.join(packDirectory.path, '$packBaseName.pack')).writeAsBytes(
+    packBytes,
+    flush: true,
+  );
+  await File(p.join(packDirectory.path, '$packBaseName.idx')).writeAsBytes(
+    const GitPackIndexCodec().encode(index),
+    flush: true,
+  );
+
+  for (final objectId in objectIds) {
+    final loosePath = repository.resolveLooseObjectPath(objectId);
+    final looseFile = File(loosePath);
+    if (await looseFile.exists()) {
+      await looseFile.delete();
+    }
+  }
 }
 
 GitCommitSignature _signature(int timestampSeconds) {
