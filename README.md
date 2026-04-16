@@ -12,8 +12,8 @@ A pure Dart foundation for reading and writing Git repositories and objects.
 
 ## Status
 
-This package is in the early scaffold stage. The current API focuses on stable
-value objects, repository layout, repository discovery, and loose object
+This package is in the foundational plumbing stage. The current API focuses on
+stable value objects, repository layout, repository discovery, and loose object
 read/write plus file-based ref storage, git index read/write, working tree
 staging helpers, staged tree writing, commit/tree parsing, packfile and pack
 index encoding/decoding, commit writing, delta application, thin-pack base
@@ -80,6 +80,8 @@ print(head.name);
 
 ## Roadmap
 
+### Delivered foundation
+
 - [x] Repository and object database primitives
   Repository discovery, object ids, loose object read/write, refs, commit/tree
   parsing, packfile support, pack indexes, and thin-pack base resolution.
@@ -124,6 +126,28 @@ print(head.name);
   Expand pathspec handling, ignore integration, reflog support, `stash(...)`,
   author/date overrides, and other quality-of-life behaviors after the basic
   flow works.
+
+### Next roadmap
+
+- [ ] Merge and patch completeness
+  Support unrelated histories, binary patch application, richer file mode
+  transitions, and better non-text fallbacks for `merge(...)` and `apply(...)`.
+- [ ] Remote refspec and transport parity
+  Expand `push(...)` / `fetch(...)` refspec handling with wildcard and delete
+  flows, then grow beyond filesystem remotes with transport abstraction that
+  can support HTTP and SSH later.
+- [ ] Stash and recovery workflows
+  Build on `stash(...)` / `stashApply(...)` with list/drop/pop style helpers,
+  better recovery flows, and deeper reflog-oriented ergonomics.
+- [ ] Ref and revision ergonomics
+  Add focused APIs for tags, richer revision selectors, and higher-level ref
+  listing/query helpers without collapsing back into shelling out to `git`.
+- [ ] Conflict and index parity
+  Preserve and expose more of Git's conflicted index model so merge, apply,
+  stash, and future recovery APIs can round-trip unresolved states cleanly.
+- [ ] Compatibility and fixture depth
+  Broaden test coverage around SHA-256 repositories, packed-only repositories,
+  larger fixture graphs, and cross-platform filesystem edge cases.
 
 ## Contributing
 
