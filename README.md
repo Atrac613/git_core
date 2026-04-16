@@ -129,7 +129,7 @@ print(head.name);
 
 ### Next roadmap
 
-- [ ] Merge and patch completeness
+- [x] Merge and patch completeness
   Support unrelated histories, binary patch application, richer file mode
   transitions, and better non-text fallbacks for `merge(...)` and `apply(...)`.
 - [x] Remote refspec and transport parity
@@ -145,7 +145,7 @@ print(head.name);
 - [x] Conflict and index parity
   Preserve and expose more of Git's conflicted index model so merge, apply,
   stash, and future recovery APIs can round-trip unresolved states cleanly.
-- [ ] Compatibility and fixture depth
+- [x] Compatibility and fixture depth
   Broaden test coverage around SHA-256 repositories, packed-only repositories,
   larger fixture graphs, and cross-platform filesystem edge cases.
 

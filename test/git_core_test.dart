@@ -1088,6 +1088,55 @@ void main() {
       expect(restored.bytes, orderedEquals('hello'.codeUnits));
     });
 
+    test('supports end-to-end sha256 repositories and remotes', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      final cloneRoot = await Directory.systemTemp.createTemp(
+        'git_core_sha256_clone_',
+      );
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+      addTearDown(() => cloneRoot.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      await File(p.join(localFixture.workTree.path, 'README.md')).writeAsString(
+        'hello sha256\n',
+      );
+      final index = await localRepository.add(
+        ['README.md'],
+        algorithm: GitHashAlgorithm.sha256,
+      );
+      final commitId = await localRepository.commitIndex(
+        index,
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+
+      final pushResult = await localRepository.push('origin');
+      final clonePath = p.join(cloneRoot.path, 'clone');
+      final cloneResult = await GitRepository.clone(
+        remoteFixture.directory.path,
+        clonePath,
+      );
+      final clonedRepository = (await GitRepository.discover(clonePath))!;
+
+      expect(index.checksumAlgorithm, GitHashAlgorithm.sha256);
+      expect(commitId.isSha256, isTrue);
+      expect(pushResult.references.single.objectId, commitId);
+      expect(cloneResult.objectId, commitId);
+      expect(await clonedRepository.revParse('HEAD'), commitId);
+      expect(
+        (await clonedRepository.readObject(commitId))?.type,
+        GitObjectType.commit,
+      );
+    });
+
     test('writes and reads a direct reference', () async {
       final fixture = await _createWorkTreeRepository();
       addTearDown(() => fixture.workTree.delete(recursive: true));
@@ -3046,6 +3095,36 @@ void main() {
       );
     });
 
+    test('stashes and reapplies symlink targets', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      final notes = File(p.join(fixture.workTree.path, 'notes.txt'));
+      final linkPath = p.join(fixture.workTree.path, 'current');
+      await readme.writeAsString('base\n');
+      await notes.writeAsString('notes\n');
+      await Link(linkPath).create('README.md');
+      await repository.add(['README.md', 'notes.txt', 'current']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await Link(linkPath).delete();
+      await Link(linkPath).create('notes.txt');
+
+      final stashResult = await repository.stash(
+        author: _signature(1700000100),
+      );
+      final applyResult = await repository.stashApply();
+
+      expect(stashResult.created, isTrue);
+      expect(applyResult.applied, isTrue);
+      expect(await Link(linkPath).target(), 'notes.txt');
+    }, skip: Platform.isWindows);
+
     test('lists stash entries, applies selectors, and drops older entries',
         () async {
       final fixture = await _createWorkTreeRepository();
@@ -3516,6 +3595,49 @@ void main() {
         (await localRepository.readObject(commitId))?.type,
         GitObjectType.commit,
       );
+    });
+
+    test('fetches larger packed histories from filesystem remotes', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createWorkTreeRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.workTree.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      final remoteRepository = remoteFixture.repository;
+      final remoteReadme =
+          File(p.join(remoteFixture.workTree.path, 'README.md'));
+
+      GitObjectId? headCommitId;
+      for (var index = 0; index < 12; index++) {
+        await remoteReadme.writeAsString('commit $index\n');
+        await remoteRepository.add(['README.md']);
+        headCommitId = await remoteRepository.commit(
+          author: _signature(1700000000 + index),
+          message: 'Commit $index\n',
+        );
+      }
+      await _packAllLooseObjects(remoteRepository);
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.workTree.path,
+        ),
+      );
+
+      final fetchResult = await localRepository.fetch('origin');
+      final logEntries = await localRepository.log(
+        'refs/remotes/origin/main',
+        maxCount: 20,
+      );
+
+      expect(
+        fetchResult.references.single.status,
+        GitFetchReferenceStatus.updated,
+      );
+      expect(logEntries, hasLength(12));
+      expect(logEntries.first.objectId, headCommitId);
     });
 
     test('pushes the current branch to a configured bare filesystem remote',
@@ -4211,6 +4333,39 @@ void main() {
       );
     });
 
+    test('clones packed-only filesystem remotes', () async {
+      final sourceFixture = await _createWorkTreeRepository();
+      final cloneRoot = await Directory.systemTemp.createTemp(
+        'git_core_clone_packed_fixture_',
+      );
+      addTearDown(() => sourceFixture.workTree.delete(recursive: true));
+      addTearDown(() => cloneRoot.delete(recursive: true));
+
+      final sourceRepository = sourceFixture.repository;
+      final sourceReadme =
+          File(p.join(sourceFixture.workTree.path, 'README.md'));
+      await sourceReadme.writeAsString('packed clone\n');
+      await sourceRepository.add(['README.md']);
+      final commitId = await sourceRepository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+      await _packAllLooseObjects(sourceRepository);
+
+      final clonePath = p.join(cloneRoot.path, 'clone');
+      final result = await GitRepository.clone(
+        sourceFixture.workTree.path,
+        clonePath,
+      );
+
+      expect(result.objectId, commitId);
+      expect(await sourceRepository.readLooseObject(commitId), isNull);
+      expect(
+        await File(p.join(clonePath, 'README.md')).readAsString(),
+        'packed clone\n',
+      );
+    });
+
     test('rejects cloning into a non-empty target directory', () async {
       final sourceFixture = await _createWorkTreeRepository();
       final remoteFixture = await _createBareRepository();
@@ -4755,6 +4910,35 @@ Future<void> _packRepositoryObjects(
       await looseFile.delete();
     }
   }
+}
+
+Future<void> _packAllLooseObjects(GitRepository repository) async {
+  final objectIds = <GitObjectId>[];
+  final objectDirectory = Directory(repository.objectDirectoryPath);
+  await for (final entity in objectDirectory.list(followLinks: false)) {
+    if (entity is! Directory) {
+      continue;
+    }
+    final directoryName = p.basename(entity.path);
+    if (directoryName == 'pack' || directoryName.length != 2) {
+      continue;
+    }
+
+    await for (final child in entity.list(followLinks: false)) {
+      if (child is! File) {
+        continue;
+      }
+      final hex = '$directoryName${p.basename(child.path)}';
+      if (GitObjectId.isValidHex(hex)) {
+        objectIds.add(GitObjectId.fromHex(hex));
+      }
+    }
+  }
+
+  if (objectIds.isEmpty) {
+    return;
+  }
+  await _packRepositoryObjects(repository, objectIds);
 }
 
 GitCommitSignature _signature(int timestampSeconds) {
