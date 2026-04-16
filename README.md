@@ -20,17 +20,17 @@ index encoding/decoding, commit writing, delta application, thin-pack base
 resolution, and minimal porcelain-style `add(...)`, `commit(...)`, and
 `status(...)` flows plus inspection helpers like `lsFiles(...)`,
 `revParse(...)`, `show(...)`, `diff(...)`, `log(...)`, `checkIgnore(...)`,
-and `mergeBase(...)` plus deterministic and 3-way work tree patch application
-through `apply(...)`, structured conflict results for agents, and unified diff
-parsing/encoding through `GitDiffCodec` plus focused `branch(...)`,
-`branches(...)`, and `checkout(...)` support plus `reset(...)` /
-`restore(...)` history editing helpers plus linked `worktree(...)` planning
-with dry-run operation results plus remote configuration and remote-tracking ref
-helpers, plus filesystem-remote `fetch(...)` / `push(...)` / fast-forward
-`pull(...)` plumbing plus basic filesystem `clone(...)` and text-oriented
-`merge(...)`, including pack-backed repository object reads, pack import/export
-flows, and missing-object transfer negotiation for filesystem remotes, rather
-than shelling out to the Git CLI.
+`reflog(...)`, and `mergeBase(...)` plus deterministic and 3-way work tree
+patch application through `apply(...)`, structured conflict results for agents,
+and unified diff parsing/encoding through `GitDiffCodec` plus focused
+`branch(...)`, `branches(...)`, and `checkout(...)` support plus
+`reset(...)` / `restore(...)` history editing helpers plus linked
+`worktree(...)` planning with dry-run operation results plus remote
+configuration and remote-tracking ref helpers, plus filesystem-remote
+`fetch(...)` / `push(...)` / fast-forward `pull(...)` plumbing plus basic
+filesystem `clone(...)` and text-oriented `merge(...)`, including pack-backed
+repository object reads, pack import/export flows, and missing-object transfer
+negotiation for filesystem remotes, rather than shelling out to the Git CLI.
 
 ## Initial API
 

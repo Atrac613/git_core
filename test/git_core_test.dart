@@ -359,6 +359,53 @@ void main() {
     });
   });
 
+  group('GitReflogCodec', () {
+    test('encodes and decodes reflog entries', () {
+      final entries = [
+        GitReflogEntry(
+          newObjectId: GitObjectId.fromHex(
+            '0123456789abcdef0123456789abcdef01234567',
+          ),
+          actor: const GitCommitSignature(
+            name: 'Alice Example',
+            email: 'alice@example.com',
+            timestampSeconds: 1700000000,
+            timezoneOffset: '+0900',
+          ),
+          message: 'commit: Initial commit',
+        ),
+        GitReflogEntry(
+          previousObjectId: GitObjectId.fromHex(
+            '0123456789abcdef0123456789abcdef01234567',
+          ),
+          newObjectId: GitObjectId.fromHex(
+            '89abcdef0123456789abcdef0123456789abcdef',
+          ),
+          actor: const GitCommitSignature(
+            name: 'Bob Example',
+            email: 'bob@example.com',
+            timestampSeconds: 1700000100,
+            timezoneOffset: '+0900',
+          ),
+          message: 'reset: moving to HEAD^',
+        ),
+      ];
+
+      final codec = const GitReflogCodec();
+      final decoded = codec.decode(codec.encode(entries));
+
+      expect(decoded, hasLength(2));
+      expect(decoded.first.previousObjectId, isNull);
+      expect(decoded.first.newObjectId, entries.first.newObjectId);
+      expect(decoded.first.actor.name, 'Alice Example');
+      expect(decoded.first.message, 'commit: Initial commit');
+      expect(decoded.last.previousObjectId, entries.last.previousObjectId);
+      expect(decoded.last.newObjectId, entries.last.newObjectId);
+      expect(decoded.last.actor.email, 'bob@example.com');
+      expect(decoded.last.message, 'reset: moving to HEAD^');
+    });
+  });
+
   group('GitIndexCodec', () {
     test('encodes and decodes a version 2 index with extensions', () {
       final index = GitIndex(
@@ -2301,6 +2348,67 @@ void main() {
       expect(headReference, isNotNull);
       expect(headReference!.isDirect, isTrue);
       expect(headReference.objectId, commitId);
+    });
+
+    test('records reflog entries for branch updates and HEAD moves', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('main\n');
+      await repository.add(['README.md']);
+      final initialCommitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await repository.branch(
+        'feature',
+        reflogActor: _signature(1700000100),
+      );
+      await repository.checkout(
+        'feature',
+        reflogActor: _signature(1700000200),
+      );
+
+      await readme.writeAsString('feature\n');
+      await repository.add(['README.md']);
+      final featureCommitId = await repository.commit(
+        author: _signature(1700000300),
+        message: 'Feature commit\n',
+      );
+
+      await repository.reset(
+        'HEAD^',
+        reflogActor: _signature(1700000400),
+      );
+
+      final headEntries = await repository.reflog();
+      final featureEntries = await repository.reflog(referenceName: 'feature');
+      final mainEntries = await repository.reflog(referenceName: 'main');
+
+      expect(headEntries.map((entry) => entry.message), [
+        'reset: moving to HEAD^',
+        'commit: Feature commit',
+        'checkout: moving from main to feature',
+        'commit: Initial commit',
+      ]);
+      expect(featureEntries.map((entry) => entry.message), [
+        'reset: moving to HEAD^',
+        'commit: Feature commit',
+        'branch: Created from HEAD',
+      ]);
+      expect(mainEntries.map((entry) => entry.message), [
+        'commit: Initial commit',
+      ]);
+      expect(headEntries.first.previousObjectId, featureCommitId);
+      expect(headEntries.first.newObjectId, initialCommitId);
+      expect(headEntries.first.actor.timestampSeconds, 1700000400);
+      expect(featureEntries.first.previousObjectId, featureCommitId);
+      expect(featureEntries.first.newObjectId, initialCommitId);
+      expect(featureEntries[1].newObjectId, featureCommitId);
+      expect(featureEntries.last.newObjectId, initialCommitId);
     });
 
     test('rejects checkout when tracked changes are present', () async {

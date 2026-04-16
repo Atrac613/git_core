@@ -31,6 +31,8 @@ import 'git_pull.dart';
 import 'git_reference.dart';
 import 'git_refspec.dart';
 import 'git_push.dart';
+import 'git_reflog.dart';
+import 'git_reflog_codec.dart';
 import 'git_reset.dart';
 import 'git_remote.dart';
 import 'git_remote_reference.dart';
@@ -382,6 +384,25 @@ final class GitRepository {
 
     await referenceFile.delete();
     return true;
+  }
+
+  Future<List<GitReflogEntry>> reflog({
+    String referenceName = 'HEAD',
+    bool newestFirst = true,
+    GitReflogCodec codec = const GitReflogCodec(),
+  }) async {
+    final normalizedReferenceName =
+        _normalizeReflogReferenceName(referenceName);
+    final reflogFile = File(resolveReflogPath(normalizedReferenceName));
+    if (!await reflogFile.exists()) {
+      return const <GitReflogEntry>[];
+    }
+
+    final entries = codec.decode(await reflogFile.readAsString());
+    if (!newestFirst) {
+      return entries;
+    }
+    return entries.reversed.toList();
   }
 
   Future<List<GitRemote>> remotes() async {
@@ -743,6 +764,7 @@ final class GitRepository {
   Future<GitPullResult> pull(
     String remoteName, {
     bool dryRun = false,
+    GitCommitSignature? reflogActor,
     GitCommitCodec commitCodec = const GitCommitCodec(),
     GitTreeCodec? treeCodec,
   }) async {
@@ -866,8 +888,11 @@ final class GitRepository {
         algorithm: targetObjectId.algorithm,
         currentIndex: currentIndex,
       );
-      await writeReference(
+      await _writeReferenceWithReflog(
         GitReference.direct(localReferenceName, targetObjectId),
+        actor: _resolveReflogActor(reflogActor),
+        message: 'pull: fast-forward '
+            '$normalizedRemoteName/${_branchShortName(localReferenceName)}',
       );
     }
 
@@ -1148,7 +1173,11 @@ final class GitRepository {
 
     final writableReferenceName =
         await _resolveWritableReferenceName(referenceName);
-    await writeReference(GitReference.direct(writableReferenceName, commitId));
+    await _writeReferenceWithReflog(
+      GitReference.direct(writableReferenceName, commitId),
+      actor: committer ?? author,
+      message: 'commit: ${_summarizeReflogMessage(message)}',
+    );
     return commitId;
   }
 
@@ -1535,6 +1564,7 @@ final class GitRepository {
     String branchName, {
     String startPoint = 'HEAD',
     bool force = false,
+    GitCommitSignature? reflogActor,
     GitCommitCodec commitCodec = const GitCommitCodec(),
   }) async {
     final referenceName = _normalizeBranchReferenceName(branchName);
@@ -1553,7 +1583,13 @@ final class GitRepository {
     }
 
     final reference = GitReference.direct(referenceName, objectId);
-    await writeReference(reference);
+    await _writeReferenceWithReflog(
+      reference,
+      actor: _resolveReflogActor(reflogActor),
+      message: force && existing != null
+          ? 'branch: Reset to ${startPoint.trim()}'
+          : 'branch: Created from ${startPoint.trim()}',
+    );
     final headReference = await readReference('HEAD');
     return GitBranch(
       name: _branchShortName(referenceName),
@@ -1612,6 +1648,7 @@ final class GitRepository {
     bool create = false,
     String startPoint = 'HEAD',
     bool force = false,
+    GitCommitSignature? reflogActor,
     GitCommitCodec commitCodec = const GitCommitCodec(),
     GitTreeCodec? treeCodec,
   }) async {
@@ -1628,6 +1665,7 @@ final class GitRepository {
         targetReferenceName!,
         startPoint: startPoint,
         force: force,
+        reflogActor: reflogActor,
         commitCodec: commitCodec,
       );
     }
@@ -1667,10 +1705,24 @@ final class GitRepository {
       currentIndex: currentIndex,
     );
 
+    final currentHeadReference = await readReference('HEAD');
+    final currentHeadObjectId = await resolveReferenceObjectId('HEAD');
     if (targetReferenceName != null) {
-      await writeReference(GitReference.symbolic('HEAD', targetReferenceName));
+      await _writeReferenceWithReflog(
+        GitReference.symbolic('HEAD', targetReferenceName),
+        actor: _resolveReflogActor(reflogActor),
+        message: 'checkout: moving from '
+            '${_describeReflogLocation(currentHeadReference, currentHeadObjectId)} '
+            'to ${_branchShortName(targetReferenceName)}',
+      );
     } else {
-      await writeReference(GitReference.direct('HEAD', targetObjectId));
+      await _writeReferenceWithReflog(
+        GitReference.direct('HEAD', targetObjectId),
+        actor: _resolveReflogActor(reflogActor),
+        message: 'checkout: moving from '
+            '${_describeReflogLocation(currentHeadReference, currentHeadObjectId)} '
+            'to ${targetObjectId.hex}',
+      );
     }
 
     return GitCheckoutResult(
@@ -1684,6 +1736,7 @@ final class GitRepository {
     String target, {
     String referenceName = 'HEAD',
     GitResetMode mode = GitResetMode.mixed,
+    GitCommitSignature? reflogActor,
     GitCommitCodec commitCodec = const GitCommitCodec(),
     GitTreeCodec? treeCodec,
   }) async {
@@ -1724,8 +1777,10 @@ final class GitRepository {
       );
     }
 
-    await writeReference(
+    await _writeReferenceWithReflog(
       GitReference.direct(writableReferenceName, targetObjectId),
+      actor: _resolveReflogActor(reflogActor),
+      message: 'reset: moving to ${target.trim()}',
     );
     return GitResetResult(
       objectId: targetObjectId,
@@ -1857,6 +1912,7 @@ final class GitRepository {
     String startPoint = 'HEAD',
     String? branchName,
     bool dryRun = false,
+    GitCommitSignature? reflogActor,
     GitCommitCodec commitCodec = const GitCommitCodec(),
     GitTreeCodec? treeCodec,
   }) async {
@@ -2011,8 +2067,10 @@ final class GitRepository {
         flush: true,
       );
       if (referenceName != null) {
-        await writeReference(
+        await _writeReferenceWithReflog(
           GitReference.direct(referenceName, targetObjectId),
+          actor: _resolveReflogActor(reflogActor),
+          message: 'branch: Created from ${startPoint.trim()}',
         );
       }
       await linkedRepository._restoreWorkTreePaths(
@@ -2339,8 +2397,10 @@ final class GitRepository {
         algorithm: incomingObjectId.algorithm,
         currentIndex: currentIndex,
       );
-      await writeReference(
+      await _writeReferenceWithReflog(
         GitReference.direct(writableReferenceName, incomingObjectId),
+        actor: committer ?? author ?? _resolveReflogActor(null),
+        message: 'merge ${revision.trim()}: fast-forward',
       );
       return GitMergeResult(
         status: GitMergeStatus.fastForward,
@@ -2392,8 +2452,10 @@ final class GitRepository {
         algorithm: incomingObjectId.algorithm,
         currentIndex: currentIndex,
       );
-      await writeReference(
+      await _writeReferenceWithReflog(
         GitReference.direct(writableReferenceName, incomingObjectId),
+        actor: committer ?? author ?? _resolveReflogActor(null),
+        message: 'merge ${revision.trim()}: fast-forward',
       );
       return GitMergeResult(
         status: GitMergeStatus.fastForward,
@@ -2506,8 +2568,12 @@ final class GitRepository {
       mergedIndex,
       codec: GitIndexCodec(checksumAlgorithm: mergedIndex.checksumAlgorithm),
     );
-    await writeReference(
+    await _writeReferenceWithReflog(
       GitReference.direct(writableReferenceName, mergeCommitId),
+      actor: committer ?? author,
+      message: 'merge ${revision.trim()}: ${_summarizeReflogMessage(
+        message ?? 'Merge ${revision.trim()}\n',
+      )}',
     );
 
     return GitMergeResult(
@@ -2533,6 +2599,148 @@ final class GitRepository {
     return normalized == 'HEAD'
         ? headFilePath
         : p.join(commonDirectoryPath, normalized);
+  }
+
+  String resolveReflogPath(String referenceName) {
+    final normalized = _normalizeReflogReferenceName(referenceName);
+    return normalized == 'HEAD'
+        ? p.join(gitDirectoryPath, 'logs', 'HEAD')
+        : p.join(commonDirectoryPath, 'logs', normalized);
+  }
+
+  Future<void> _writeReferenceWithReflog(
+    GitReference reference, {
+    required GitCommitSignature actor,
+    required String message,
+    GitReflogCodec codec = const GitReflogCodec(),
+  }) async {
+    final headReference = await readReference('HEAD');
+    final headTargetReferenceName = headReference?.targetReferenceName;
+    final oldReferenceObjectId = await resolveReferenceObjectId(reference.name);
+    final oldHeadObjectId =
+        reference.name == 'HEAD' || headTargetReferenceName == reference.name
+            ? await resolveReferenceObjectId('HEAD')
+            : null;
+
+    await writeReference(reference);
+
+    final newReferenceObjectId = await resolveReferenceObjectId(reference.name);
+    await _appendReflogEntry(
+      reference.name,
+      GitReflogEntry(
+        previousObjectId: oldReferenceObjectId,
+        newObjectId: newReferenceObjectId,
+        actor: actor,
+        message: message,
+      ),
+      codec: codec,
+    );
+    if (reference.name != 'HEAD' && headTargetReferenceName == reference.name) {
+      await _appendReflogEntry(
+        'HEAD',
+        GitReflogEntry(
+          previousObjectId: oldHeadObjectId,
+          newObjectId: newReferenceObjectId,
+          actor: actor,
+          message: message,
+        ),
+        codec: codec,
+      );
+    }
+  }
+
+  Future<void> _appendReflogEntry(
+    String referenceName,
+    GitReflogEntry entry, {
+    GitReflogCodec codec = const GitReflogCodec(),
+  }) async {
+    final normalized = _normalizeReflogReferenceName(referenceName);
+    if (!_shouldWriteReflogForReference(normalized)) {
+      return;
+    }
+
+    final reflogFile = File(resolveReflogPath(normalized));
+    await reflogFile.parent.create(recursive: true);
+    await reflogFile.writeAsString(
+      codec.encodeLine(entry),
+      mode: FileMode.writeOnlyAppend,
+      flush: true,
+    );
+  }
+
+  GitCommitSignature _resolveReflogActor(GitCommitSignature? actor) {
+    if (actor != null) {
+      return actor;
+    }
+
+    final environment = Platform.environment;
+    final name = environment['GIT_COMMITTER_NAME'] ??
+        environment['GIT_AUTHOR_NAME'] ??
+        environment['USER'] ??
+        environment['USERNAME'] ??
+        'git_core';
+    final email = environment['GIT_COMMITTER_EMAIL'] ??
+        environment['GIT_AUTHOR_EMAIL'] ??
+        '$name@localhost';
+    final now = DateTime.now().toLocal();
+    return GitCommitSignature(
+      name: name,
+      email: email,
+      timestampSeconds: now.millisecondsSinceEpoch ~/ 1000,
+      timezoneOffset: _formatTimezoneOffset(now.timeZoneOffset),
+    );
+  }
+
+  static String _describeReflogLocation(
+    GitReference? headReference,
+    GitObjectId? objectId,
+  ) {
+    final targetReferenceName = headReference?.targetReferenceName;
+    if (targetReferenceName != null &&
+        targetReferenceName.startsWith('refs/heads/')) {
+      return _branchShortName(targetReferenceName);
+    }
+    return objectId?.hex ?? 'unborn';
+  }
+
+  static String _summarizeReflogMessage(String message) {
+    final trimmed = message.trimRight();
+    if (trimmed.isEmpty) {
+      return 'update';
+    }
+    return LineSplitter.split(trimmed).first.trim();
+  }
+
+  static bool _shouldWriteReflogForReference(String referenceName) {
+    return referenceName == 'HEAD' ||
+        referenceName == 'refs/stash' ||
+        referenceName.startsWith('refs/heads/');
+  }
+
+  static String _normalizeReflogReferenceName(String referenceName) {
+    final trimmed = referenceName.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError.value(
+        referenceName,
+        'referenceName',
+        'Reflog reference name must not be empty.',
+      );
+    }
+    if (trimmed == 'HEAD') {
+      return 'HEAD';
+    }
+    if (trimmed == 'stash') {
+      return 'refs/stash';
+    }
+    return trimmed.startsWith('refs/') ? trimmed : 'refs/heads/$trimmed';
+  }
+
+  static String _formatTimezoneOffset(Duration offset) {
+    final sign = offset.isNegative ? '-' : '+';
+    final absoluteOffset = offset.abs();
+    final hours = absoluteOffset.inHours.toString().padLeft(2, '0');
+    final minutes = (absoluteOffset.inMinutes % 60).toString().padLeft(2, '0');
+    return '$sign$hours$minutes';
   }
 
   static String _normalizeRemoteName(String name) {
