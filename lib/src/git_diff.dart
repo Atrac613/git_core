@@ -1,3 +1,4 @@
+import 'git_conflict.dart';
 import 'git_object_id.dart';
 
 enum GitDiffChangeType {
@@ -50,6 +51,7 @@ final class GitDiffEntry {
     this.newBytes,
     this.binary = false,
     this.hunks = const [],
+    this.conflict,
   });
 
   final String path;
@@ -62,4 +64,7 @@ final class GitDiffEntry {
   final List<int>? newBytes;
   final bool binary;
   final List<GitDiffHunk> hunks;
+  final GitConflictEntry? conflict;
+
+  bool get conflicted => conflict != null;
 }

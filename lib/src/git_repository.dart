@@ -46,6 +46,7 @@ import 'git_tag_codec.dart';
 import 'git_tree.dart';
 import 'git_tree_codec.dart';
 import 'git_worktree.dart';
+import 'git_write_tree.dart';
 
 final class GitRepository {
   GitRepository._({
@@ -1272,9 +1273,18 @@ final class GitRepository {
     GitIndex index, {
     GitTreeCodec? codec,
   }) async {
-    if (index.entries.any((entry) => entry.stage != 0)) {
+    final checkResult = checkWriteTreeFromIndex(index);
+    if (!checkResult.canWrite) {
+      final description = checkResult.conflicts
+          .map(
+            (conflict) =>
+                '${conflict.path} (stages ${conflict.stages.join(', ')})',
+          )
+          .join(', ');
       throw StateError(
-          'Cannot write a tree from an index with unmerged entries.');
+        'Cannot write a tree from an index with unmerged entries: '
+        '$description.',
+      );
     }
 
     final effectiveCodec = codec ??
@@ -1286,6 +1296,22 @@ final class GitRepository {
       index.entries,
       algorithm: index.checksumAlgorithm,
       codec: effectiveCodec,
+    );
+  }
+
+  GitWriteTreeCheckResult checkWriteTreeFromIndex(
+    GitIndex index,
+  ) {
+    final groupedConflicts = _groupConflictedIndexEntries(index.entries);
+    return GitWriteTreeCheckResult(
+      conflicts: [
+        for (final path in groupedConflicts.keys.toList()..sort())
+          GitWriteTreeConflict(
+            path: path,
+            stages: groupedConflicts[path]!.map((entry) => entry.stage).toList()
+              ..sort(),
+          ),
+      ],
     );
   }
 
@@ -1433,11 +1459,13 @@ final class GitRepository {
     }
 
     final effectiveIndex = index ?? await readIndex() ?? const GitIndex();
-    if (effectiveIndex.entries.any((entry) => entry.stage != 0)) {
-      throw StateError(
-        'Status does not yet support indexes with unmerged entries.',
-      );
-    }
+    final stagedEntries = {
+      for (final entry in effectiveIndex.entries)
+        if (entry.stage == 0) entry.path: entry,
+    };
+    final conflictedEntries = _groupConflictedIndexEntries(
+      effectiveIndex.entries,
+    );
 
     final headEntries = await _readReferenceTreeEntries(
       referenceName,
@@ -1449,7 +1477,8 @@ final class GitRepository {
     );
     final paths = <String>{
       ...headEntries.keys,
-      ...effectiveIndex.entries.map((entry) => entry.path),
+      ...stagedEntries.keys,
+      ...conflictedEntries.keys,
       ...workTreeEntries.keys,
     }.toList()
       ..sort();
@@ -1460,20 +1489,57 @@ final class GitRepository {
 
     final statusEntries = <GitStatusEntry>[];
     for (final path in filteredPaths) {
-      final indexEntry = effectiveIndex.entryForPath(path);
-      final indexStatus = _compareIndexStatus(headEntries[path], indexEntry);
-      var workTreeStatus =
-          _compareWorkTreeStatus(indexEntry, workTreeEntries[path]);
-      if (workTreeStatus == GitFileStatus.untracked) {
+      final conflictEntries = conflictedEntries[path];
+      final workTreeEntry = workTreeEntries[path];
+      late final GitFileStatus indexStatus;
+      late final GitFileStatus workTreeStatus;
+      GitConflictEntry? conflict;
+
+      if (conflictEntries != null) {
+        indexStatus = GitFileStatus.conflicted;
+        workTreeStatus = _compareWorkTreeStatus(
+          _preferredConflictIndexEntryForWorkTree(conflictEntries),
+          workTreeEntry,
+        );
+        conflict = _toConflictEntry(path, conflictEntries);
+      } else {
+        final indexEntry = stagedEntries[path];
+        indexStatus = _compareIndexStatus(headEntries[path], indexEntry);
+        var resolvedWorkTreeStatus = _compareWorkTreeStatus(
+          indexEntry,
+          workTreeEntry,
+        );
+        if (resolvedWorkTreeStatus == GitFileStatus.untracked) {
+          final ignoreMatches = await checkIgnore([path]);
+          if (ignoreMatches.isNotEmpty) {
+            if (!includeIgnored) {
+              continue;
+            }
+            resolvedWorkTreeStatus = GitFileStatus.ignored;
+          }
+        }
+        workTreeStatus = resolvedWorkTreeStatus;
+      }
+
+      if (conflict == null && workTreeStatus == GitFileStatus.untracked) {
         final ignoreMatches = await checkIgnore([path]);
         if (ignoreMatches.isNotEmpty) {
           if (!includeIgnored) {
             continue;
           }
-          workTreeStatus = GitFileStatus.ignored;
+          statusEntries.add(
+            GitStatusEntry(
+              path: path,
+              indexStatus: indexStatus,
+              workTreeStatus: GitFileStatus.ignored,
+            ),
+          );
+          continue;
         }
       }
-      if (indexStatus == GitFileStatus.unchanged &&
+
+      if (conflict == null &&
+          indexStatus == GitFileStatus.unchanged &&
           workTreeStatus == GitFileStatus.unchanged) {
         continue;
       }
@@ -1482,6 +1548,7 @@ final class GitRepository {
           path: path,
           indexStatus: indexStatus,
           workTreeStatus: workTreeStatus,
+          conflict: conflict,
         ),
       );
     }
@@ -1646,10 +1713,13 @@ final class GitRepository {
     GitTreeCodec? treeCodec,
   }) async {
     final effectiveIndex = index ?? await readIndex() ?? const GitIndex();
-    if (effectiveIndex.entries.any((entry) => entry.stage != 0)) {
-      throw StateError(
-          'Diff does not yet support indexes with unmerged entries.');
-    }
+    final stagedEntries = {
+      for (final entry in effectiveIndex.entries)
+        if (entry.stage == 0) entry.path: entry,
+    };
+    final conflictedEntries = _groupConflictedIndexEntries(
+      effectiveIndex.entries,
+    );
 
     if (staged) {
       final referenceEntries = await _readReferenceTreeEntries(
@@ -1657,12 +1727,10 @@ final class GitRepository {
         commitCodec: commitCodec,
         treeCodec: treeCodec,
       );
-      final indexEntries = {
-        for (final entry in effectiveIndex.entries) entry.path: entry,
-      };
       final paths = <String>{
         ...referenceEntries.keys,
-        ...indexEntries.keys,
+        ...stagedEntries.keys,
+        ...conflictedEntries.keys,
       }.toList()
         ..sort();
       final filteredPaths = _filterPathsByPathspecs(paths, pathspecs);
@@ -1670,31 +1738,42 @@ final class GitRepository {
       final diffEntries = <GitDiffEntry>[];
       for (final path in filteredPaths) {
         final referenceEntry = referenceEntries[path];
-        final indexEntry = indexEntries[path];
-        final changeType = _toDiffChangeType(
-          _compareIndexStatus(referenceEntry, indexEntry),
-        );
-        if (changeType == null) {
+        final conflictEntries = conflictedEntries[path];
+        final conflict = conflictEntries == null
+            ? null
+            : _toConflictEntry(path, conflictEntries);
+        final indexEntry = conflictEntries == null
+            ? stagedEntries[path]
+            : _selectConflictIndexEntryForStagedDiff(
+                referenceEntry,
+                conflictEntries,
+              );
+        if (indexEntry == null) {
           continue;
         }
+        final changeType = _toDiffChangeType(
+              conflict == null
+                  ? _compareIndexStatus(referenceEntry, indexEntry)
+                  : GitFileStatus.conflicted,
+            ) ??
+            GitDiffChangeType.modified;
 
         final oldBytes = referenceEntry == null
             ? null
             : await _readBlobObjectBytes(referenceEntry.objectId);
-        final newBytes = indexEntry == null
-            ? null
-            : await _readBlobObjectBytes(indexEntry.objectId);
+        final newBytes = await _readBlobObjectBytes(indexEntry.objectId);
 
         diffEntries.add(
           _buildDiffEntry(
             path: path,
             changeType: changeType,
             oldMode: referenceEntry?.mode,
-            newMode: indexEntry?.treeMode,
+            newMode: indexEntry.treeMode,
             oldObjectId: referenceEntry?.objectId,
-            newObjectId: indexEntry?.objectId,
+            newObjectId: indexEntry.objectId,
             oldBytes: oldBytes,
             newBytes: newBytes,
+            conflict: conflict,
           ),
         );
       }
@@ -1710,7 +1789,8 @@ final class GitRepository {
       effectiveIndex: effectiveIndex,
     );
     final paths = <String>{
-      ...effectiveIndex.entries.map((entry) => entry.path),
+      ...stagedEntries.keys,
+      ...conflictedEntries.keys,
       if (includeUntracked) ...workTreeEntries.keys,
     }.toList()
       ..sort();
@@ -1718,7 +1798,13 @@ final class GitRepository {
 
     final diffEntries = <GitDiffEntry>[];
     for (final path in filteredPaths) {
-      final indexEntry = effectiveIndex.entryForPath(path);
+      final conflictEntries = conflictedEntries[path];
+      final conflict = conflictEntries == null
+          ? null
+          : _toConflictEntry(path, conflictEntries);
+      final indexEntry = conflictEntries == null
+          ? stagedEntries[path]
+          : _preferredConflictIndexEntryForWorkTree(conflictEntries);
       final workTreeEntry = workTreeEntries[path];
       if (indexEntry == null && workTreeEntry != null) {
         final ignoreMatches = await checkIgnore([path]);
@@ -1749,6 +1835,7 @@ final class GitRepository {
           newObjectId: workTreeEntry?.objectId,
           oldBytes: oldBytes,
           newBytes: newBytes,
+          conflict: conflict,
         ),
       );
     }
@@ -4195,6 +4282,63 @@ final class GitRepository {
     return null;
   }
 
+  static Map<String, List<GitIndexEntry>> _groupConflictedIndexEntries(
+    Iterable<GitIndexEntry> entries,
+  ) {
+    final grouped = <String, List<GitIndexEntry>>{};
+    for (final entry in entries) {
+      if (entry.stage == 0) {
+        continue;
+      }
+      grouped.putIfAbsent(entry.path, () => []).add(entry);
+    }
+    for (final entry in grouped.values) {
+      entry.sort((left, right) => left.stage - right.stage);
+    }
+    return grouped;
+  }
+
+  static GitConflictEntry _toConflictEntry(
+    String path,
+    List<GitIndexEntry> entries,
+  ) {
+    return GitConflictEntry(
+      path: path,
+      base: _toConflictStageEntry(entries, 1),
+      ours: _toConflictStageEntry(entries, 2),
+      theirs: _toConflictStageEntry(entries, 3),
+    );
+  }
+
+  static GitIndexEntry? _preferredConflictIndexEntryForWorkTree(
+    List<GitIndexEntry> entries,
+  ) {
+    for (final preferredStage in const [2, 3, 1]) {
+      for (final entry in entries) {
+        if (entry.stage == preferredStage) {
+          return entry;
+        }
+      }
+    }
+    return entries.isEmpty ? null : entries.first;
+  }
+
+  static GitIndexEntry? _selectConflictIndexEntryForStagedDiff(
+    _GitTreeSnapshotEntry? referenceEntry,
+    List<GitIndexEntry> entries,
+  ) {
+    for (final preferredStage in const [2, 3, 1]) {
+      for (final entry in entries) {
+        if (entry.stage == preferredStage &&
+            _compareIndexStatus(referenceEntry, entry) !=
+                GitFileStatus.unchanged) {
+          return entry;
+        }
+      }
+    }
+    return _preferredConflictIndexEntryForWorkTree(entries);
+  }
+
   static String? _matchRefSpecPattern(String pattern, String referenceName) {
     final wildcardIndex = pattern.indexOf('*');
     if (wildcardIndex == -1) {
@@ -4958,7 +5102,9 @@ final class GitRepository {
   static GitDiffChangeType? _toDiffChangeType(GitFileStatus status) {
     return switch (status) {
       GitFileStatus.added || GitFileStatus.untracked => GitDiffChangeType.added,
-      GitFileStatus.modified => GitDiffChangeType.modified,
+      GitFileStatus.modified ||
+      GitFileStatus.conflicted =>
+        GitDiffChangeType.modified,
       GitFileStatus.deleted => GitDiffChangeType.deleted,
       GitFileStatus.unchanged || GitFileStatus.ignored => null,
     };
@@ -7446,6 +7592,7 @@ final class GitRepository {
     required GitObjectId? newObjectId,
     required List<int>? oldBytes,
     required List<int>? newBytes,
+    GitConflictEntry? conflict,
   }) {
     final binary = _isBinaryDiffBytes(oldBytes) || _isBinaryDiffBytes(newBytes);
     return GitDiffEntry(
@@ -7464,6 +7611,7 @@ final class GitRepository {
               oldBytes == null ? '' : _decodeDiffText(oldBytes),
               newBytes == null ? '' : _decodeDiffText(newBytes),
             ),
+      conflict: conflict,
     );
   }
 

@@ -45,3 +45,4 @@ export 'src/git_tag_codec.dart';
 export 'src/git_tree.dart';
 export 'src/git_tree_codec.dart';
 export 'src/git_worktree.dart';
+export 'src/git_write_tree.dart';

@@ -1275,6 +1275,30 @@ void main() {
       expect(nestedEntries.single.mode, '100644');
     });
 
+    test('reports conflicted paths before writing a tree from the index',
+        () async {
+      final fixture = await _createTextMergeConflictRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final index = await fixture.repository.readIndex();
+      final checkResult = fixture.repository.checkWriteTreeFromIndex(index!);
+
+      expect(checkResult.canWrite, isFalse);
+      expect(checkResult.conflicts, hasLength(1));
+      expect(checkResult.conflicts.single.path, 'README.md');
+      expect(checkResult.conflicts.single.stages, [1, 2, 3]);
+      expect(
+        () => fixture.repository.writeTreeFromIndex(index),
+        throwsA(
+          isA<StateError>().having(
+            (error) => error.message,
+            'message',
+            contains('README.md (stages 1, 2, 3)'),
+          ),
+        ),
+      );
+    });
+
     test('writes a commit object from a tree', () async {
       final fixture = await _createWorkTreeRepository();
       addTearDown(() => fixture.workTree.delete(recursive: true));
@@ -1562,6 +1586,35 @@ void main() {
       ]);
       expect(scopedStatus.entries.first.workTreeStatus, GitFileStatus.ignored);
       expect(scopedStatus.entries.last.workTreeStatus, GitFileStatus.modified);
+    });
+
+    test('reports conflicted index entries in status', () async {
+      final fixture = await _createTextMergeConflictRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final status = await fixture.repository.status();
+      final entry = status.entries.single;
+
+      expect(status.isClean, isFalse);
+      expect(status.hasStagedChanges, isTrue);
+      expect(status.hasUnstagedChanges, isTrue);
+      expect(entry.path, 'README.md');
+      expect(entry.indexStatus, GitFileStatus.conflicted);
+      expect(entry.workTreeStatus, GitFileStatus.unchanged);
+      expect(entry.conflict, isNotNull);
+      expect(entry.conflict!.base, isNotNull);
+      expect(entry.conflict!.ours, isNotNull);
+      expect(entry.conflict!.theirs, isNotNull);
+
+      await fixture.readme.writeAsString('one\ntwo resolved\nthree\n');
+
+      final modifiedStatus = await fixture.repository.status();
+      expect(
+          modifiedStatus.entries.single.indexStatus, GitFileStatus.conflicted);
+      expect(
+        modifiedStatus.entries.single.workTreeStatus,
+        GitFileStatus.modified,
+      );
     });
 
     test('commits the current index through the porcelain helper', () async {
@@ -1899,6 +1952,33 @@ void main() {
       );
     });
 
+    test('returns conflict metadata in staged diffs for unmerged index paths',
+        () async {
+      final fixture = await _createTextMergeConflictRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final entries = await fixture.repository.diff(staged: true);
+      final entry = entries.single;
+
+      expect(entries, hasLength(1));
+      expect(entry.path, 'README.md');
+      expect(entry.changeType, GitDiffChangeType.modified);
+      expect(entry.conflicted, isTrue);
+      expect(entry.conflict, isNotNull);
+      expect(entry.conflict!.base, isNotNull);
+      expect(entry.conflict!.ours, isNotNull);
+      expect(entry.conflict!.theirs, isNotNull);
+      expect(
+        entry.hunks.single.lines.map((line) => (line.type, line.text)),
+        orderedEquals([
+          (GitDiffLineType.context, 'one\n'),
+          (GitDiffLineType.deletion, 'two ours\n'),
+          (GitDiffLineType.addition, 'two incoming\n'),
+          (GitDiffLineType.context, 'three\n'),
+        ]),
+      );
+    });
+
     test('builds an unstaged diff against the index', () async {
       final fixture = await _createWorkTreeRepository();
       addTearDown(() => fixture.workTree.delete(recursive: true));
@@ -1928,6 +2008,32 @@ void main() {
         orderedEquals([
           (GitDiffLineType.deletion, 'hello\n'),
           (GitDiffLineType.addition, 'goodbye\n'),
+        ]),
+      );
+    });
+
+    test('returns conflict metadata in unstaged diffs for manual resolutions',
+        () async {
+      final fixture = await _createTextMergeConflictRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      await fixture.readme.writeAsString('one\ntwo resolved\nthree\n');
+
+      final entries = await fixture.repository.diff();
+      final entry = entries.single;
+
+      expect(entries, hasLength(1));
+      expect(entry.path, 'README.md');
+      expect(entry.changeType, GitDiffChangeType.modified);
+      expect(entry.conflicted, isTrue);
+      expect(entry.conflict, isNotNull);
+      expect(
+        entry.hunks.single.lines.map((line) => (line.type, line.text)),
+        orderedEquals([
+          (GitDiffLineType.context, 'one\n'),
+          (GitDiffLineType.deletion, 'two ours\n'),
+          (GitDiffLineType.addition, 'two resolved\n'),
+          (GitDiffLineType.context, 'three\n'),
         ]),
       );
     });
@@ -4939,6 +5045,51 @@ Future<void> _packAllLooseObjects(GitRepository repository) async {
     return;
   }
   await _packRepositoryObjects(repository, objectIds);
+}
+
+Future<({GitRepository repository, Directory workTree, File readme})>
+    _createTextMergeConflictRepository() async {
+  final fixture = await _createWorkTreeRepository();
+  final repository = fixture.repository;
+  final readme = File(p.join(fixture.workTree.path, 'README.md'));
+
+  await readme.writeAsString('one\ntwo\nthree\n');
+  await repository.add(['README.md']);
+  await repository.commit(
+    author: _signature(1700000000),
+    message: 'Base commit\n',
+  );
+
+  await repository.checkout(
+    'feature',
+    create: true,
+    force: true,
+  );
+  await readme.writeAsString('one\ntwo incoming\nthree\n');
+  await repository.add(['README.md']);
+  await repository.commit(
+    author: _signature(1700000100),
+    message: 'Feature commit\n',
+  );
+
+  await repository.checkout('main', force: true);
+  await readme.writeAsString('one\ntwo ours\nthree\n');
+  await repository.add(['README.md']);
+  await repository.commit(
+    author: _signature(1700000200),
+    message: 'Main commit\n',
+  );
+
+  final mergeResult = await repository.merge('feature');
+  if (mergeResult.status != GitMergeStatus.conflict) {
+    throw StateError('Expected merge conflict fixture to produce a conflict.');
+  }
+
+  return (
+    repository: repository,
+    workTree: fixture.workTree,
+    readme: readme,
+  );
 }
 
 GitCommitSignature _signature(int timestampSeconds) {
