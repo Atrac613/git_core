@@ -169,8 +169,7 @@ final class GitRepository {
       basePath: Directory.current.path,
       operation: 'clone(...)',
     );
-    final remoteRepository = remoteTransport.repository;
-    final remoteHeadReference = await remoteRepository.readReference('HEAD');
+    final remoteHeadReference = await remoteTransport.readReference('HEAD');
     final targetReferenceName = branchName == null
         ? remoteHeadReference?.targetReferenceName
         : _normalizeBranchReferenceName(branchName);
@@ -771,17 +770,16 @@ final class GitRepository {
       basePath: path,
       operation: 'fetch(...)',
     );
-    final remoteRepository = remoteTransport.repository;
     final mappings = await _expandFetchRefSpecs(
       refSpecs?.toList() ?? configuredRemote.fetchRefSpecs,
-      remoteRepository,
+      remoteTransport,
     );
     final commitCache = <GitObjectId, GitCommit>{};
     final fetchedReferences = <GitFetchedReference>[];
 
     for (final mapping in mappings) {
       final objectsFetched = await _copyReachableObjectsFromRepository(
-        remoteRepository,
+        remoteTransport,
         mapping.objectId,
         dryRun: dryRun,
         commitCodec: commitCodec,
@@ -795,7 +793,7 @@ final class GitRepository {
           await _canFastForwardFetchedReference(
             previousObjectId,
             mapping.objectId,
-            remoteRepository: remoteRepository,
+            remoteTransport: remoteTransport,
             commitCodec: commitCodec,
             cache: commitCache,
           );
@@ -861,9 +859,7 @@ final class GitRepository {
       basePath: path,
       operation: 'push(...)',
     );
-    final remoteRepository = remoteTransport.repository;
-    final remoteReferenceNames =
-        await remoteRepository._listReferenceNamesUnder(
+    final remoteReferenceNames = await remoteTransport.listReferenceNamesUnder(
       'refs',
     );
     final mappings = await _expandPushRefSpecs(
@@ -876,7 +872,7 @@ final class GitRepository {
     final pushedReferences = <GitPushedReference>[];
 
     for (final mapping in mappings) {
-      final previousObjectId = await remoteRepository.resolveReferenceObjectId(
+      final previousObjectId = await remoteTransport.resolveReferenceObjectId(
         mapping.destinationReferenceName,
       );
       late final GitPushReferenceStatus status;
@@ -887,12 +883,12 @@ final class GitRepository {
           status = GitPushReferenceStatus.upToDate;
         } else {
           await _ensurePushDestinationSafe(
-            remoteRepository,
+            remoteTransport,
             mapping.destinationReferenceName,
           );
           status = GitPushReferenceStatus.deleted;
           if (!dryRun) {
-            await remoteRepository.deleteReference(
+            await remoteTransport.deleteReference(
               mapping.destinationReferenceName,
             );
           }
@@ -906,7 +902,7 @@ final class GitRepository {
             await _canFastForwardFetchedReference(
               previousObjectId,
               objectId,
-              remoteRepository: remoteRepository,
+              remoteTransport: remoteTransport,
               commitCodec: commitCodec,
               cache: commitCache,
             );
@@ -918,11 +914,11 @@ final class GitRepository {
           status = GitPushReferenceStatus.rejected;
         } else {
           await _ensurePushDestinationSafe(
-            remoteRepository,
+            remoteTransport,
             mapping.destinationReferenceName,
           );
           objectsPushed = await _copyReachableObjectsToRepository(
-            remoteRepository,
+            remoteTransport,
             objectId,
             dryRun: dryRun,
             commitCodec: commitCodec,
@@ -930,7 +926,7 @@ final class GitRepository {
           );
           status = GitPushReferenceStatus.updated;
           if (!dryRun) {
-            await remoteRepository.writeReference(
+            await remoteTransport.writeReference(
               GitReference.direct(
                 mapping.destinationReferenceName,
                 objectId,
@@ -989,12 +985,6 @@ final class GitRepository {
     final remoteReferenceName = 'refs/heads/$branchName';
     final remoteTrackingReferenceName =
         'refs/remotes/$normalizedRemoteName/$branchName';
-    final remoteTransport = await _openRemoteTransport(
-      configuredRemote.url,
-      basePath: path,
-      operation: 'pull(...)',
-    );
-    final remoteRepository = remoteTransport.repository;
     final fetchResult = await fetch(
       normalizedRemoteName,
       refSpecs: [
@@ -1018,6 +1008,13 @@ final class GitRepository {
     final currentObjectId = await resolveReferenceObjectId(localReferenceName);
     final targetObjectId = fetchedReference.objectId;
     final commitCache = <GitObjectId, GitCommit>{};
+    final dryRunRemoteTransport = dryRun
+        ? await _openRemoteTransport(
+            configuredRemote.url,
+            basePath: path,
+            operation: 'pull(...)',
+          )
+        : null;
 
     late final GitPullStatus status;
     if (fetchedReference.status == GitFetchReferenceStatus.rejected) {
@@ -1031,7 +1028,7 @@ final class GitRepository {
           ? await _canFastForwardFetchedReference(
               currentObjectId,
               targetObjectId,
-              remoteRepository: remoteRepository,
+              remoteTransport: dryRunRemoteTransport!,
               commitCodec: commitCodec,
               cache: commitCache,
             )
@@ -1048,7 +1045,7 @@ final class GitRepository {
             ? await _canFastForwardFetchedReference(
                 targetObjectId,
                 currentObjectId,
-                remoteRepository: remoteRepository,
+                remoteTransport: dryRunRemoteTransport!,
                 commitCodec: commitCodec,
                 cache: commitCache,
               )
@@ -3897,11 +3894,11 @@ final class GitRepository {
 
   Future<List<_GitFetchMapping>> _expandFetchRefSpecs(
     List<GitRefSpec> fetchRefSpecs,
-    GitRepository remoteRepository,
+    _GitRemoteTransport remoteTransport,
   ) async {
     final mappingsByDestination = <String, _GitFetchMapping>{};
     final remoteReferenceNames =
-        await remoteRepository._listReferenceNamesUnder('refs');
+        await remoteTransport.listReferenceNamesUnder('refs');
 
     for (final fetchRefSpec in fetchRefSpecs) {
       final sourcePattern = fetchRefSpec.source;
@@ -3926,7 +3923,7 @@ final class GitRepository {
             continue;
           }
 
-          final objectId = await remoteRepository.resolveReferenceObjectId(
+          final objectId = await remoteTransport.resolveReferenceObjectId(
             sourceReferenceName,
           );
           if (objectId == null) {
@@ -3945,7 +3942,7 @@ final class GitRepository {
           );
         }
       } else {
-        final objectId = await remoteRepository.resolveReferenceObjectId(
+        final objectId = await remoteTransport.resolveReferenceObjectId(
           sourcePattern,
         );
         if (objectId == null) {
@@ -4429,7 +4426,7 @@ final class GitRepository {
   }
 
   Future<int> _copyReachableObjectsToRepository(
-    GitRepository destinationRepository,
+    _GitRemoteTransport destinationRepository,
     GitObjectId rootObjectId, {
     bool dryRun = false,
     required GitCommitCodec commitCodec,
@@ -4444,7 +4441,7 @@ final class GitRepository {
       treeCodec: treeCodec,
     );
     if (!dryRun && missingObjectIds.isNotEmpty) {
-      await destinationRepository._importPackBytes(
+      await destinationRepository.importPackBytes(
         await _exportPackForObjectIds(
           missingObjectIds,
           objectReader: readObject,
@@ -4455,7 +4452,7 @@ final class GitRepository {
   }
 
   Future<void> _ensurePushDestinationSafe(
-    GitRepository remoteRepository,
+    _GitRemoteTransport remoteRepository,
     String destinationReferenceName,
   ) async {
     if (remoteRepository.bare) {
@@ -4471,7 +4468,7 @@ final class GitRepository {
   }
 
   Future<int> _copyReachableObjectsFromRepository(
-    GitRepository remoteRepository,
+    _GitRemoteTransport remoteRepository,
     GitObjectId rootObjectId, {
     bool dryRun = false,
     required GitCommitCodec commitCodec,
@@ -4487,10 +4484,7 @@ final class GitRepository {
     );
     if (!dryRun && missingObjectIds.isNotEmpty) {
       await _importPackBytes(
-        await remoteRepository._exportPackForObjectIds(
-          missingObjectIds,
-          objectReader: remoteRepository.readObject,
-        ),
+        await remoteRepository.exportPackForObjectIds(missingObjectIds),
       );
     }
     return missingObjectIds.length;
@@ -4655,17 +4649,17 @@ final class GitRepository {
   Future<bool> _canFastForwardFetchedReference(
     GitObjectId currentObjectId,
     GitObjectId nextObjectId, {
-    required GitRepository remoteRepository,
+    required _GitRemoteTransport remoteTransport,
     required GitCommitCodec commitCodec,
     required Map<GitObjectId, GitCommit> cache,
   }) async {
     final currentObject = await _readObjectFromRepositories(
       currentObjectId,
-      remoteRepository,
+      remoteTransport,
     );
     final nextObject = await _readObjectFromRepositories(
       nextObjectId,
-      remoteRepository,
+      remoteTransport,
     );
     if (currentObject == null ||
         nextObject == null ||
@@ -4677,7 +4671,7 @@ final class GitRepository {
     return _isCommitAncestorAcrossRepositories(
       currentObjectId,
       nextObjectId,
-      remoteRepository: remoteRepository,
+      remoteTransport: remoteTransport,
       codec: commitCodec,
       cache: cache,
     );
@@ -4685,7 +4679,7 @@ final class GitRepository {
 
   Future<GitObject?> _readObjectFromRepositories(
     GitObjectId objectId,
-    GitRepository remoteRepository,
+    _GitRemoteTransport remoteRepository,
   ) async {
     return await readObject(objectId) ??
         await remoteRepository.readObject(objectId);
@@ -6300,7 +6294,7 @@ final class GitRepository {
   Future<bool> _isCommitAncestorAcrossRepositories(
     GitObjectId ancestorCommitId,
     GitObjectId descendantCommitId, {
-    required GitRepository remoteRepository,
+    required _GitRemoteTransport remoteTransport,
     required GitCommitCodec codec,
     required Map<GitObjectId, GitCommit> cache,
   }) async {
@@ -6318,7 +6312,7 @@ final class GitRepository {
 
       final commit = await _readCommitCachedAcrossRepositories(
         currentCommitId,
-        remoteRepository: remoteRepository,
+        remoteTransport: remoteTransport,
         codec: codec,
         cache: cache,
       );
@@ -6330,7 +6324,7 @@ final class GitRepository {
 
   Future<GitCommit> _readCommitCachedAcrossRepositories(
     GitObjectId commitId, {
-    required GitRepository remoteRepository,
+    required _GitRemoteTransport remoteTransport,
     required GitCommitCodec codec,
     required Map<GitObjectId, GitCommit> cache,
   }) async {
@@ -6341,7 +6335,7 @@ final class GitRepository {
 
     final object = await _readObjectFromRepositories(
       commitId,
-      remoteRepository,
+      remoteTransport,
     );
     if (object == null || object.type != GitObjectType.commit) {
       throw StateError('Missing commit object for $commitId.');
@@ -8036,10 +8030,15 @@ final class _GitStashStackEntry {
 }
 
 final class _GitRemoteTransport {
-  const _GitRemoteTransport._({
+  _GitRemoteTransport._filesystem({
     required this.remoteUrl,
     required this.repository,
-  });
+  }) : httpBaseUri = null;
+
+  _GitRemoteTransport._http({
+    required this.remoteUrl,
+    required this.httpBaseUri,
+  }) : repository = null;
 
   static Future<_GitRemoteTransport> open(
     String remoteUrl, {
@@ -8051,33 +8050,414 @@ final class _GitRemoteTransport {
       throw StateError('Remote URL must not be empty.');
     }
 
-    late final String remotePath;
     if (trimmedUrl.startsWith('file://')) {
-      remotePath = Uri.parse(trimmedUrl).toFilePath(
+      final remotePath = Uri.parse(trimmedUrl).toFilePath(
         windows: Platform.isWindows,
       );
-    } else if (trimmedUrl.contains('://')) {
-      throw UnsupportedError(
-        'Only filesystem remotes are supported by $operation.',
-      );
-    } else {
-      remotePath =
-          p.isAbsolute(trimmedUrl) ? trimmedUrl : p.join(basePath, trimmedUrl);
+      return _openFilesystem(trimmedUrl, remotePath);
     }
 
+    final parsedUri = Uri.tryParse(trimmedUrl);
+    if (parsedUri != null &&
+        (parsedUri.scheme == 'http' || parsedUri.scheme == 'https')) {
+      if (operation == 'push(...)') {
+        throw UnsupportedError(
+          'HTTP remotes are read-only for push(...).',
+        );
+      }
+      return _GitRemoteTransport._http(
+        remoteUrl: trimmedUrl,
+        httpBaseUri: _normalizeHttpBaseUri(parsedUri),
+      );
+    }
+
+    if (trimmedUrl.contains('://')) {
+      throw UnsupportedError(
+        'Unsupported remote transport for $operation: $trimmedUrl.',
+      );
+    }
+
+    final remotePath =
+        p.isAbsolute(trimmedUrl) ? trimmedUrl : p.join(basePath, trimmedUrl);
+    return _openFilesystem(trimmedUrl, remotePath);
+  }
+
+  static Future<_GitRemoteTransport> _openFilesystem(
+    String remoteUrl,
+    String remotePath,
+  ) async {
     final repository = await GitRepository.discover(remotePath);
     if (repository == null) {
       throw StateError('Could not discover remote repository at $remoteUrl.');
     }
 
-    return _GitRemoteTransport._(
-      remoteUrl: trimmedUrl,
+    return _GitRemoteTransport._filesystem(
+      remoteUrl: remoteUrl,
       repository: repository,
     );
   }
 
+  static Uri _normalizeHttpBaseUri(Uri uri) {
+    final sanitized = uri.replace(
+      query: null,
+      fragment: null,
+    );
+    final normalizedPath =
+        sanitized.path.endsWith('/') ? sanitized.path : '${sanitized.path}/';
+    return sanitized.replace(path: normalizedPath);
+  }
+
   final String remoteUrl;
-  final GitRepository repository;
+  final GitRepository? repository;
+  final Uri? httpBaseUri;
+
+  final Map<String, GitObjectId> _httpReferenceObjectIdsCache = {};
+  GitReference? _httpHeadReferenceCache;
+  List<String>? _httpPackNamesCache;
+  final Map<String, List<int>> _httpPackIndexBytesCache = {};
+  final Map<String, List<int>> _httpPackBytesCache = {};
+
+  bool get bare => repository?.bare ?? true;
+
+  Future<GitReference?> readReference(String referenceName) async {
+    if (repository case final repository?) {
+      return repository.readReference(referenceName);
+    }
+
+    if (referenceName == 'HEAD') {
+      final cached = _httpHeadReferenceCache;
+      if (cached != null) {
+        return cached;
+      }
+      final contents = await _fetchHttpText('HEAD');
+      if (contents == null) {
+        return null;
+      }
+      final reference = GitReference.fromStorageValue(
+        'HEAD',
+        contents.trimRight(),
+      );
+      _httpHeadReferenceCache = reference;
+      return reference;
+    }
+
+    final contents = await _fetchHttpText(referenceName);
+    if (contents != null) {
+      return GitReference.fromStorageValue(
+        referenceName,
+        contents.trimRight(),
+      );
+    }
+
+    final objectId = await resolveReferenceObjectId(referenceName);
+    if (objectId == null) {
+      return null;
+    }
+    return GitReference.direct(referenceName, objectId);
+  }
+
+  Future<GitObjectId?> resolveReferenceObjectId(String referenceName) async {
+    if (repository case final repository?) {
+      return repository.resolveReferenceObjectId(referenceName);
+    }
+
+    if (referenceName == 'HEAD') {
+      final headReference = await readReference('HEAD');
+      if (headReference == null) {
+        return null;
+      }
+      return switch (headReference.target) {
+        GitDirectReferenceTarget(:final objectId) => objectId,
+        GitSymbolicReferenceTarget(:final referenceName) =>
+          await resolveReferenceObjectId(referenceName),
+      };
+    }
+
+    final references = await _loadHttpReferenceObjectIds();
+    final cachedObjectId = references[referenceName];
+    if (cachedObjectId != null) {
+      return cachedObjectId;
+    }
+
+    final contents = await _fetchHttpText(referenceName);
+    if (contents == null) {
+      return null;
+    }
+    final reference = GitReference.fromStorageValue(
+      referenceName,
+      contents.trimRight(),
+    );
+    return switch (reference.target) {
+      GitDirectReferenceTarget(:final objectId) => objectId,
+      GitSymbolicReferenceTarget(:final referenceName) =>
+        await resolveReferenceObjectId(referenceName),
+    };
+  }
+
+  Future<List<String>> listReferenceNamesUnder(String baseReferenceName) async {
+    if (repository case final repository?) {
+      return repository._listReferenceNamesUnder(baseReferenceName);
+    }
+
+    final prefix = '$baseReferenceName/';
+    final references = await _loadHttpReferenceObjectIds();
+    final names = <String>[
+      for (final referenceName in references.keys)
+        if (referenceName.startsWith(prefix)) referenceName,
+    ];
+    final headReference = await readReference('HEAD');
+    final headTargetReferenceName = headReference?.targetReferenceName;
+    if (headTargetReferenceName != null &&
+        headTargetReferenceName.startsWith(prefix) &&
+        !names.contains(headTargetReferenceName)) {
+      names.add(headTargetReferenceName);
+    }
+    names.sort();
+    return names;
+  }
+
+  Future<GitObject?> readObject(GitObjectId objectId) async {
+    if (repository case final repository?) {
+      return repository.readObject(objectId);
+    }
+    return _readHttpObject(
+      objectId,
+      activePackNames: const <String>{},
+    );
+  }
+
+  Future<void> writeReference(GitReference reference) async {
+    if (repository case final repository?) {
+      await repository.writeReference(reference);
+      return;
+    }
+    throw UnsupportedError(
+      'HTTP remotes are read-only and cannot update ${reference.name}.',
+    );
+  }
+
+  Future<bool> deleteReference(String referenceName) async {
+    if (repository case final repository?) {
+      return repository.deleteReference(referenceName);
+    }
+    throw UnsupportedError(
+      'HTTP remotes are read-only and cannot delete $referenceName.',
+    );
+  }
+
+  Future<List<int>> exportPackForObjectIds(
+    List<GitObjectId> objectIds,
+  ) async {
+    if (repository case final repository?) {
+      return repository._exportPackForObjectIds(
+        objectIds,
+        objectReader: repository.readObject,
+      );
+    }
+    if (objectIds.isEmpty) {
+      return const <int>[];
+    }
+
+    final algorithm = objectIds.first.algorithm;
+    final entries = <GitPackObjectEntry>[];
+    for (final objectId in objectIds) {
+      if (objectId.algorithm != algorithm) {
+        throw StateError(
+          'Pack export requires all object ids to use the same algorithm.',
+        );
+      }
+      final object = await readObject(objectId);
+      if (object == null) {
+        throw StateError('Missing object for pack export: $objectId.');
+      }
+      entries.add(GitPackObjectEntry(object));
+    }
+
+    return GitPackCodec(
+      checksumAlgorithm: algorithm,
+    ).encode(
+      GitPack(
+        checksumAlgorithm: algorithm,
+        entries: entries,
+      ),
+    );
+  }
+
+  Future<int> importPackBytes(List<int> packBytes) async {
+    if (repository case final repository?) {
+      return repository._importPackBytes(packBytes);
+    }
+    throw UnsupportedError(
+      'HTTP remotes are read-only and cannot receive pack data.',
+    );
+  }
+
+  Future<Map<String, GitObjectId>> _loadHttpReferenceObjectIds() async {
+    if (_httpReferenceObjectIdsCache.isNotEmpty) {
+      return _httpReferenceObjectIdsCache;
+    }
+
+    final infoRefsText = await _fetchHttpText('info/refs');
+    if (infoRefsText == null) {
+      return _httpReferenceObjectIdsCache;
+    }
+
+    for (final line in const LineSplitter().convert(infoRefsText)) {
+      final trimmed = line.trim();
+      if (trimmed.isEmpty || trimmed.startsWith('#')) {
+        continue;
+      }
+      final parts = trimmed.split(RegExp(r'\s+'));
+      if (parts.length < 2 || !GitObjectId.isValidHex(parts.first)) {
+        continue;
+      }
+      _httpReferenceObjectIdsCache[parts[1]] = GitObjectId.fromHex(parts.first);
+    }
+    return _httpReferenceObjectIdsCache;
+  }
+
+  Future<List<String>> _loadHttpPackNames() async {
+    final cached = _httpPackNamesCache;
+    if (cached != null) {
+      return cached;
+    }
+
+    final infoPacksText = await _fetchHttpText('objects/info/packs');
+    if (infoPacksText == null) {
+      _httpPackNamesCache = const <String>[];
+      return _httpPackNamesCache!;
+    }
+
+    final packNames = <String>[
+      for (final line in const LineSplitter().convert(infoPacksText))
+        if (line.startsWith('P ')) line.substring(2).trim(),
+    ]..sort();
+    _httpPackNamesCache = packNames;
+    return packNames;
+  }
+
+  Future<GitObject?> _readHttpObject(
+    GitObjectId objectId, {
+    required Set<String> activePackNames,
+  }) async {
+    final looseObjectBytes = await _fetchHttpBytes(
+      'objects/${objectId.hex.substring(0, 2)}/${objectId.hex.substring(2)}',
+    );
+    if (looseObjectBytes != null) {
+      return const GitLooseObjectCodec().decode(zlib.decode(looseObjectBytes));
+    }
+
+    final packNames = await _loadHttpPackNames();
+    if (packNames.isEmpty) {
+      return null;
+    }
+
+    final packCodec = GitPackCodec(checksumAlgorithm: objectId.algorithm);
+    final packIndexCodec =
+        GitPackIndexCodec(checksumAlgorithm: objectId.algorithm);
+    final packResolver = GitPackResolver(objectIdAlgorithm: objectId.algorithm);
+
+    for (final packName in packNames) {
+      if (activePackNames.contains(packName)) {
+        continue;
+      }
+
+      final indexBytes = await _fetchCachedHttpPackIndexBytes(packName);
+      if (indexBytes == null) {
+        continue;
+      }
+      final index = packIndexCodec.decode(indexBytes);
+      if (index.entryForObjectId(objectId) == null) {
+        continue;
+      }
+
+      final packBytes = await _fetchCachedHttpPackBytes(packName);
+      if (packBytes == null) {
+        continue;
+      }
+      final pack = packCodec.decode(packBytes);
+      final resolvedEntries = await packResolver.resolve(
+        pack,
+        externalBaseResolver: (baseObjectId) => _readHttpObject(
+          baseObjectId,
+          activePackNames: {
+            ...activePackNames,
+            packName,
+          },
+        ),
+      );
+      for (final resolvedEntry in resolvedEntries) {
+        if (resolvedEntry.objectId == objectId) {
+          return resolvedEntry.object;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  Future<List<int>?> _fetchCachedHttpPackIndexBytes(String packName) async {
+    final cached = _httpPackIndexBytesCache[packName];
+    if (cached != null) {
+      return cached;
+    }
+
+    final indexName = p.setExtension(packName, '.idx');
+    final bytes = await _fetchHttpBytes('objects/pack/$indexName');
+    if (bytes != null) {
+      _httpPackIndexBytesCache[packName] = bytes;
+    }
+    return bytes;
+  }
+
+  Future<List<int>?> _fetchCachedHttpPackBytes(String packName) async {
+    final cached = _httpPackBytesCache[packName];
+    if (cached != null) {
+      return cached;
+    }
+
+    final bytes = await _fetchHttpBytes('objects/pack/$packName');
+    if (bytes != null) {
+      _httpPackBytesCache[packName] = bytes;
+    }
+    return bytes;
+  }
+
+  Future<List<int>?> _fetchHttpBytes(String relativePath) async {
+    final requestUri = httpBaseUri!.resolve(relativePath);
+    final client = HttpClient();
+    try {
+      final request = await client.getUrl(requestUri);
+      final response = await request.close();
+      if (response.statusCode == HttpStatus.notFound) {
+        await response.drain<void>();
+        return null;
+      }
+      if (response.statusCode != HttpStatus.ok) {
+        final body = await utf8.decoder.bind(response).join();
+        throw StateError(
+          'Remote HTTP request failed for $requestUri: '
+                  '${response.statusCode} ${response.reasonPhrase} '
+                  '${body.trim()}'
+              .trim(),
+        );
+      }
+      return response.fold<List<int>>(
+        <int>[],
+        (bytes, chunk) => bytes..addAll(chunk),
+      );
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<String?> _fetchHttpText(String relativePath) async {
+    final bytes = await _fetchHttpBytes(relativePath);
+    if (bytes == null) {
+      return null;
+    }
+    return utf8.decode(bytes);
+  }
 }
 
 final class _GitFetchMapping {

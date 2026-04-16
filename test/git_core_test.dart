@@ -3703,6 +3703,51 @@ void main() {
       );
     });
 
+    test('fetches packed objects from a configured HTTP remote', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createWorkTreeRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.workTree.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      final remoteRepository = remoteFixture.repository;
+      final remoteReadme =
+          File(p.join(remoteFixture.workTree.path, 'README.md'));
+
+      await remoteReadme.writeAsString('packed http\n');
+      await remoteRepository.add(['README.md']);
+      final commitId = await remoteRepository.commit(
+        author: _signature(1700000000),
+        message: 'Packed HTTP commit\n',
+      );
+      await _packAllLooseObjects(remoteRepository);
+      await _writeHttpServerInfo(remoteRepository);
+      final serverInfo =
+          await _serveGitDirectory(remoteRepository.gitDirectoryPath);
+      addTearDown(() => serverInfo.server.close(force: true));
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: serverInfo.baseUrl,
+        ),
+      );
+
+      final result = await localRepository.fetch('origin');
+
+      expect(result.references, hasLength(1));
+      expect(result.references.single.status, GitFetchReferenceStatus.updated);
+      expect(
+        await localRepository
+            .resolveReferenceObjectId('refs/remotes/origin/main'),
+        commitId,
+      );
+      expect(
+        (await localRepository.readObject(commitId))?.type,
+        GitObjectType.commit,
+      );
+    });
+
     test('fetches larger packed histories from filesystem remotes', () async {
       final localFixture = await _createWorkTreeRepository();
       final remoteFixture = await _createWorkTreeRepository();
@@ -4640,6 +4685,42 @@ void main() {
       );
     });
 
+    test('clones a static HTTP remote and checks out its head branch',
+        () async {
+      final sourceFixture = await _createWorkTreeRepository();
+      final cloneRoot = await Directory.systemTemp.createTemp(
+        'git_core_http_clone_fixture_',
+      );
+      addTearDown(() => sourceFixture.workTree.delete(recursive: true));
+      addTearDown(() => cloneRoot.delete(recursive: true));
+
+      final sourceRepository = sourceFixture.repository;
+      final sourceReadme =
+          File(p.join(sourceFixture.workTree.path, 'README.md'));
+      await sourceReadme.writeAsString('http clone\n');
+      final sourceIndex = await sourceRepository.add(['README.md']);
+      final commitId = await sourceRepository.commitIndex(
+        sourceIndex,
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+      await _writeHttpServerInfo(sourceRepository);
+      final serverInfo =
+          await _serveGitDirectory(sourceRepository.gitDirectoryPath);
+      addTearDown(() => serverInfo.server.close(force: true));
+
+      final clonePath = p.join(cloneRoot.path, 'clone');
+      final result = await GitRepository.clone(
+        serverInfo.baseUrl,
+        clonePath,
+      );
+
+      expect(result.referenceName, 'refs/heads/main');
+      expect(result.objectId, commitId);
+      expect(await File(p.join(clonePath, 'README.md')).readAsString(),
+          'http clone\n');
+    });
+
     test('rejects cloning into a non-empty target directory', () async {
       final sourceFixture = await _createWorkTreeRepository();
       final remoteFixture = await _createBareRepository();
@@ -5213,6 +5294,78 @@ Future<void> _packAllLooseObjects(GitRepository repository) async {
     return;
   }
   await _packRepositoryObjects(repository, objectIds);
+}
+
+Future<void> _writeHttpServerInfo(GitRepository repository) async {
+  final infoDirectory = await Directory(
+    p.join(repository.gitDirectoryPath, 'info'),
+  ).create(recursive: true);
+  final references = await repository.references(prefix: 'refs');
+  await File(p.join(infoDirectory.path, 'refs')).writeAsString(
+    [
+      for (final reference in references)
+        '${reference.objectId.hex}\t${reference.referenceName}\n',
+    ].join(),
+    flush: true,
+  );
+
+  final objectsInfoDirectory = await Directory(
+    p.join(repository.objectDirectoryPath, 'info'),
+  ).create(recursive: true);
+  final packDirectory =
+      Directory(p.join(repository.objectDirectoryPath, 'pack'));
+  final packNames = <String>[];
+  if (await packDirectory.exists()) {
+    await for (final entity in packDirectory.list(followLinks: false)) {
+      if (entity is File && entity.path.endsWith('.pack')) {
+        packNames.add(p.basename(entity.path));
+      }
+    }
+    packNames.sort();
+  }
+  await File(p.join(objectsInfoDirectory.path, 'packs')).writeAsString(
+    [
+      for (final packName in packNames) 'P $packName\n',
+    ].join(),
+    flush: true,
+  );
+}
+
+Future<({HttpServer server, String baseUrl})> _serveGitDirectory(
+  String gitDirectoryPath,
+) async {
+  final rootPath = p.normalize(gitDirectoryPath);
+  final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  server.listen((request) async {
+    final targetPath = p.normalize(
+      p.joinAll([rootPath, ...request.uri.pathSegments]),
+    );
+    final withinRoot =
+        targetPath == rootPath || p.isWithin(rootPath, targetPath);
+    if (!withinRoot) {
+      request.response.statusCode = HttpStatus.forbidden;
+      await request.response.close();
+      return;
+    }
+
+    final file = File(targetPath);
+    if (!await file.exists()) {
+      request.response.statusCode = HttpStatus.notFound;
+      await request.response.close();
+      return;
+    }
+
+    final bytes = await file.readAsBytes();
+    request.response.statusCode = HttpStatus.ok;
+    request.response.contentLength = bytes.length;
+    request.response.add(bytes);
+    await request.response.close();
+  });
+
+  return (
+    server: server,
+    baseUrl: 'http://${server.address.host}:${server.port}/',
+  );
 }
 
 Future<({GitRepository repository, Directory workTree, File readme})>
