@@ -862,8 +862,13 @@ final class GitRepository {
       operation: 'push(...)',
     );
     final remoteRepository = remoteTransport.repository;
+    final remoteReferenceNames =
+        await remoteRepository._listReferenceNamesUnder(
+      'refs',
+    );
     final mappings = await _expandPushRefSpecs(
       refSpecs: refSpecs,
+      remoteReferenceNames: remoteReferenceNames,
       force: force,
       commitCodec: commitCodec,
     );
@@ -3913,11 +3918,11 @@ final class GitRepository {
         }
 
         for (final sourceReferenceName in remoteReferenceNames) {
-          final wildcardValue = _matchRefSpecPattern(
+          final wildcardValues = _matchRefSpecPattern(
             sourcePattern,
             sourceReferenceName,
           );
-          if (wildcardValue == null) {
+          if (wildcardValues == null) {
             continue;
           }
 
@@ -3930,7 +3935,7 @@ final class GitRepository {
 
           final destinationReferenceName = _expandRefSpecPattern(
             destinationPattern,
-            wildcardValue,
+            wildcardValues,
           );
           mappingsByDestination[destinationReferenceName] = _GitFetchMapping(
             sourceReferenceName: sourceReferenceName,
@@ -3973,6 +3978,7 @@ final class GitRepository {
 
   Future<List<_GitPushMapping>> _expandPushRefSpecs({
     Iterable<GitRefSpec>? refSpecs,
+    required Iterable<String> remoteReferenceNames,
     required bool force,
     required GitCommitCodec commitCodec,
   }) async {
@@ -3992,17 +3998,32 @@ final class GitRepository {
             'Delete push refspecs require a destination reference.',
           );
         }
-        if (destination.contains('*')) {
-          throw UnsupportedError(
-            'Wildcard delete push refspecs are not yet supported.',
-          );
+        final destinationReferenceNamePattern = destination.contains('*')
+            ? _normalizePushDestinationPattern(destination)
+            : _normalizePushDestinationReferenceName(destination);
+        if (destinationReferenceNamePattern.contains('*')) {
+          for (final remoteReferenceName in remoteReferenceNames) {
+            final wildcardValues = _matchRefSpecPattern(
+              destinationReferenceNamePattern,
+              remoteReferenceName,
+            );
+            if (wildcardValues == null) {
+              continue;
+            }
+            mappingsByDestination[remoteReferenceName] = _GitPushMapping(
+              sourceReferenceName: null,
+              destinationReferenceName: remoteReferenceName,
+              objectId: null,
+              force: force || refSpec.force,
+            );
+          }
+          continue;
         }
 
-        final destinationReferenceName =
-            _normalizePushDestinationReferenceName(destination);
-        mappingsByDestination[destinationReferenceName] = _GitPushMapping(
+        mappingsByDestination[destinationReferenceNamePattern] =
+            _GitPushMapping(
           sourceReferenceName: null,
-          destinationReferenceName: destinationReferenceName,
+          destinationReferenceName: destinationReferenceNamePattern,
           objectId: null,
           force: force || refSpec.force,
         );
@@ -4027,11 +4048,11 @@ final class GitRepository {
         }
 
         for (final sourceReferenceName in localReferenceNames) {
-          final wildcardValue = _matchRefSpecPattern(
+          final wildcardValues = _matchRefSpecPattern(
             sourcePattern,
             sourceReferenceName,
           );
-          if (wildcardValue == null) {
+          if (wildcardValues == null) {
             continue;
           }
 
@@ -4042,7 +4063,7 @@ final class GitRepository {
 
           final destinationReferenceName = _expandRefSpecPattern(
             destinationPattern,
-            wildcardValue,
+            wildcardValues,
           );
           mappingsByDestination[destinationReferenceName] = _GitPushMapping(
             sourceReferenceName: sourceReferenceName,
@@ -4339,44 +4360,72 @@ final class GitRepository {
     return _preferredConflictIndexEntryForWorkTree(entries);
   }
 
-  static String? _matchRefSpecPattern(String pattern, String referenceName) {
-    final wildcardIndex = pattern.indexOf('*');
-    if (wildcardIndex == -1) {
-      return pattern == referenceName ? '' : null;
+  static List<String>? _matchRefSpecPattern(
+    String pattern,
+    String referenceName,
+  ) {
+    final wildcardCount = '*'.allMatches(pattern).length;
+    if (wildcardCount == 0) {
+      return pattern == referenceName ? const <String>[] : null;
     }
-    if (pattern.indexOf('*', wildcardIndex + 1) != -1) {
-      throw UnsupportedError(
-        'Refspecs with multiple wildcards are not yet supported.',
+
+    final buffer = StringBuffer('^');
+    var cursor = 0;
+    while (true) {
+      final wildcardIndex = pattern.indexOf('*', cursor);
+      if (wildcardIndex == -1) {
+        buffer.write(RegExp.escape(pattern.substring(cursor)));
+        break;
+      }
+      buffer.write(
+        RegExp.escape(pattern.substring(cursor, wildcardIndex)),
       );
+      buffer.write('(.*?)');
+      cursor = wildcardIndex + 1;
     }
+    buffer.write(r'$');
 
-    final prefix = pattern.substring(0, wildcardIndex);
-    final suffix = pattern.substring(wildcardIndex + 1);
-    if (!referenceName.startsWith(prefix) || !referenceName.endsWith(suffix)) {
+    final match = RegExp(buffer.toString()).firstMatch(referenceName);
+    if (match == null) {
       return null;
     }
-
-    final wildcardStart = prefix.length;
-    final wildcardEnd = referenceName.length - suffix.length;
-    if (wildcardEnd < wildcardStart) {
-      return null;
-    }
-    return referenceName.substring(wildcardStart, wildcardEnd);
+    return [
+      for (var index = 1; index <= match.groupCount; index++)
+        match.group(index)!,
+    ];
   }
 
-  static String _expandRefSpecPattern(String pattern, String wildcardValue) {
-    final wildcardIndex = pattern.indexOf('*');
-    if (wildcardIndex == -1) {
+  static String _expandRefSpecPattern(
+    String pattern,
+    List<String> wildcardValues,
+  ) {
+    final wildcardCount = '*'.allMatches(pattern).length;
+    if (wildcardCount == 0) {
       return pattern;
     }
-    if (pattern.indexOf('*', wildcardIndex + 1) != -1) {
-      throw UnsupportedError(
-        'Refspecs with multiple wildcards are not yet supported.',
+    if (wildcardCount != wildcardValues.length) {
+      throw ArgumentError.value(
+        wildcardValues,
+        'wildcardValues',
+        'Wildcard count did not match the destination pattern.',
       );
     }
 
-    return '${pattern.substring(0, wildcardIndex)}$wildcardValue'
-        '${pattern.substring(wildcardIndex + 1)}';
+    final buffer = StringBuffer();
+    var cursor = 0;
+    var wildcardIndex = 0;
+    while (true) {
+      final nextWildcard = pattern.indexOf('*', cursor);
+      if (nextWildcard == -1) {
+        buffer.write(pattern.substring(cursor));
+        break;
+      }
+      buffer.write(pattern.substring(cursor, nextWildcard));
+      buffer.write(wildcardValues[wildcardIndex]);
+      wildcardIndex++;
+      cursor = nextWildcard + 1;
+    }
+    return buffer.toString();
   }
 
   Future<int> _copyReachableObjectsToRepository(

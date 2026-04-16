@@ -3746,6 +3746,62 @@ void main() {
       expect(logEntries.first.objectId, headCommitId);
     });
 
+    test('supports multiple wildcard fetch refspecs', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createWorkTreeRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.workTree.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      final remoteRepository = remoteFixture.repository;
+      final remoteReadme =
+          File(p.join(remoteFixture.workTree.path, 'README.md'));
+
+      await remoteReadme.writeAsString('hello\n');
+      await remoteRepository.add(['README.md']);
+      final commitId = await remoteRepository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+      await remoteRepository.branch('releases/alpha/one');
+      await remoteRepository.branch('releases/beta/two');
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.workTree.path,
+        ),
+      );
+
+      final result = await localRepository.fetch(
+        'origin',
+        refSpecs: [
+          GitRefSpec.parse(
+            'refs/heads/releases/*/*:refs/remotes/origin/releases/*/*',
+          ),
+        ],
+      );
+
+      expect(
+        result.references
+            .map((reference) => reference.destinationReferenceName),
+        orderedEquals([
+          'refs/remotes/origin/releases/alpha/one',
+          'refs/remotes/origin/releases/beta/two',
+        ]),
+      );
+      expect(
+        await localRepository
+            .resolveReferenceObjectId('refs/remotes/origin/releases/alpha/one'),
+        commitId,
+      );
+      expect(
+        await localRepository
+            .resolveReferenceObjectId('refs/remotes/origin/releases/beta/two'),
+        commitId,
+      );
+    });
+
     test('pushes the current branch to a configured bare filesystem remote',
         () async {
       final localFixture = await _createWorkTreeRepository();
@@ -3898,6 +3954,64 @@ void main() {
       );
     });
 
+    test('supports wildcard delete push refspecs', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      final remoteRepository = remoteFixture.repository;
+      final readme = File(p.join(localFixture.workTree.path, 'README.md'));
+
+      await readme.writeAsString('hello\n');
+      await localRepository.add(['README.md']);
+      await localRepository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+      await localRepository.branch('releases/alpha/one');
+      await localRepository.branch('releases/beta/two');
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+
+      await localRepository.push(
+        'origin',
+        refSpecs: [
+          GitRefSpec.parse(
+            'refs/heads/releases/*/*:refs/heads/releases/*/*',
+          ),
+        ],
+      );
+
+      final deleteResult = await localRepository.push(
+        'origin',
+        refSpecs: [
+          GitRefSpec.parse(':refs/heads/releases/*/*'),
+        ],
+      );
+
+      expect(deleteResult.references, hasLength(2));
+      expect(
+        deleteResult.references.map((reference) => reference.status),
+        everyElement(GitPushReferenceStatus.deleted),
+      );
+      expect(
+        await remoteRepository
+            .resolveReferenceObjectId('refs/heads/releases/alpha/one'),
+        isNull,
+      );
+      expect(
+        await remoteRepository
+            .resolveReferenceObjectId('refs/heads/releases/beta/two'),
+        isNull,
+      );
+    });
+
     test('supports wildcard push refspecs', () async {
       final localFixture = await _createWorkTreeRepository();
       final remoteFixture = await _createBareRepository();
@@ -3957,6 +4071,60 @@ void main() {
       expect(
         await remoteRepository.resolveReferenceObjectId('refs/heads/feature'),
         featureCommitId,
+      );
+    });
+
+    test('supports multiple wildcard push refspecs', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      final remoteRepository = remoteFixture.repository;
+      final readme = File(p.join(localFixture.workTree.path, 'README.md'));
+
+      await readme.writeAsString('base\n');
+      await localRepository.add(['README.md']);
+      final commitId = await localRepository.commit(
+        author: _signature(1700000000),
+        message: 'Base commit\n',
+      );
+      await localRepository.branch('releases/alpha/one');
+      await localRepository.branch('releases/beta/two');
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+
+      final result = await localRepository.push(
+        'origin',
+        refSpecs: [
+          GitRefSpec.parse(
+            'refs/heads/releases/*/*:refs/heads/archive/*/*',
+          ),
+        ],
+      );
+
+      expect(
+        result.references
+            .map((reference) => reference.destinationReferenceName),
+        orderedEquals([
+          'refs/heads/archive/alpha/one',
+          'refs/heads/archive/beta/two',
+        ]),
+      );
+      expect(
+        await remoteRepository
+            .resolveReferenceObjectId('refs/heads/archive/alpha/one'),
+        commitId,
+      );
+      expect(
+        await remoteRepository
+            .resolveReferenceObjectId('refs/heads/archive/beta/two'),
+        commitId,
       );
     });
 
