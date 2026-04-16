@@ -139,7 +139,7 @@ print(head.name);
 - [x] Stash and recovery workflows
   Build on `stash(...)` / `stashApply(...)` with list/drop/pop style helpers,
   better recovery flows, and deeper reflog-oriented ergonomics.
-- [ ] Ref and revision ergonomics
+- [x] Ref and revision ergonomics
   Add focused APIs for tags, richer revision selectors, and higher-level ref
   listing/query helpers without collapsing back into shelling out to `git`.
 - [ ] Conflict and index parity

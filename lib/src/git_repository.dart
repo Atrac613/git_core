@@ -29,6 +29,7 @@ import 'git_pack_index_codec.dart';
 import 'git_pack_resolver.dart';
 import 'git_pull.dart';
 import 'git_reference.dart';
+import 'git_reference_info.dart';
 import 'git_refspec.dart';
 import 'git_push.dart';
 import 'git_reflog.dart';
@@ -39,6 +40,8 @@ import 'git_remote_reference.dart';
 import 'git_restore.dart';
 import 'git_status.dart';
 import 'git_stash.dart';
+import 'git_tag.dart';
+import 'git_tag_codec.dart';
 import 'git_tree.dart';
 import 'git_tree_codec.dart';
 import 'git_worktree.dart';
@@ -386,6 +389,148 @@ final class GitRepository {
 
     await referenceFile.delete();
     return true;
+  }
+
+  Future<List<GitReferenceInfo>> references({
+    String prefix = 'refs',
+    bool peelTags = false,
+    GitTagCodec tagCodec = const GitTagCodec(),
+  }) async {
+    final referenceNames = await _listReferenceNames(prefix);
+    final references = <GitReferenceInfo>[];
+
+    for (final referenceName in referenceNames) {
+      final objectId = await resolveReferenceObjectId(referenceName);
+      if (objectId == null) {
+        continue;
+      }
+
+      references.add(
+        GitReferenceInfo(
+          referenceName: referenceName,
+          name: _referenceShortName(referenceName),
+          objectId: objectId,
+          peeledObjectId: peelTags
+              ? await _peelTagObjectId(
+                  objectId,
+                  tagCodec: tagCodec,
+                )
+              : null,
+        ),
+      );
+    }
+
+    references.sort(
+      (left, right) => left.referenceName.compareTo(right.referenceName),
+    );
+    return references;
+  }
+
+  Future<List<GitTag>> tags({
+    GitTagCodec codec = const GitTagCodec(),
+  }) async {
+    final tagReferences = await references(
+      prefix: 'refs/tags',
+      peelTags: true,
+      tagCodec: codec,
+    );
+    final tags = <GitTag>[];
+
+    for (final reference in tagReferences) {
+      final object = await readObject(reference.objectId);
+      if (object == null) {
+        continue;
+      }
+
+      if (object.type == GitObjectType.tag) {
+        final tagObject = codec.decode(object.bytes);
+        tags.add(
+          GitTag(
+            name: reference.name,
+            referenceName: reference.referenceName,
+            objectId: reference.objectId,
+            targetObjectId: tagObject.targetObjectId,
+            targetType: tagObject.targetType,
+            tagger: tagObject.tagger,
+            message: tagObject.message,
+            annotated: true,
+          ),
+        );
+      } else {
+        tags.add(
+          GitTag(
+            name: reference.name,
+            referenceName: reference.referenceName,
+            objectId: reference.objectId,
+            targetObjectId: reference.objectId,
+            targetType: object.type,
+          ),
+        );
+      }
+    }
+
+    tags.sort((left, right) => left.name.compareTo(right.name));
+    return tags;
+  }
+
+  Future<GitTag> tag(
+    String name, {
+    String target = 'HEAD',
+    String? message,
+    bool force = false,
+    GitCommitSignature? tagger,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitTagCodec tagCodec = const GitTagCodec(),
+  }) async {
+    final referenceName = _normalizeTagReferenceName(name);
+    if (!force && await readReference(referenceName) != null) {
+      throw StateError('Tag already exists: ${_tagShortName(referenceName)}.');
+    }
+
+    final targetObjectId = await revParse(
+      target,
+      commitCodec: commitCodec,
+    );
+    if (targetObjectId == null) {
+      throw StateError('Could not resolve tag target: $target.');
+    }
+
+    final targetObject = await readObject(targetObjectId);
+    if (targetObject == null) {
+      throw StateError('Could not read tag target object: $targetObjectId.');
+    }
+
+    GitObjectId objectId = targetObjectId;
+    GitCommitSignature? effectiveTagger;
+    if (message != null) {
+      effectiveTagger = tagger ?? _resolveReflogActor(null);
+      final tagObject = GitTagObject(
+        targetObjectId: targetObjectId,
+        targetType: targetObject.type,
+        name: _tagShortName(referenceName),
+        tagger: effectiveTagger,
+        message: message,
+      );
+      objectId = await writeLooseObject(
+        GitObject.tag(tagCodec.encode(tagObject)),
+        algorithm: targetObjectId.algorithm,
+      );
+    }
+
+    await writeReference(
+      GitReference.direct(referenceName, objectId),
+    );
+
+    return GitTag(
+      name: _tagShortName(referenceName),
+      referenceName: referenceName,
+      objectId: objectId,
+      targetObjectId: targetObjectId,
+      targetType: targetObject.type,
+      tagger: effectiveTagger,
+      message: message,
+      annotated: message != null,
+    );
   }
 
   Future<List<GitReflogEntry>> reflog({
@@ -1408,6 +1553,7 @@ final class GitRepository {
         case '^':
           final parentNumber = rawCount.isEmpty ? 1 : int.parse(rawCount);
           if (parentNumber == 0) {
+            objectId = await _peelTagObjectId(objectId);
             continue;
           }
           objectId = await _resolveCommitParent(
@@ -3317,6 +3463,21 @@ final class GitRepository {
     return trimmed.startsWith('refs/') ? trimmed : 'refs/heads/$trimmed';
   }
 
+  Future<GitObjectId> _peelTagObjectId(
+    GitObjectId objectId, {
+    GitTagCodec tagCodec = const GitTagCodec(),
+  }) async {
+    var currentObjectId = objectId;
+    while (true) {
+      final object = await readObject(currentObjectId);
+      if (object == null || object.type != GitObjectType.tag) {
+        return currentObjectId;
+      }
+
+      currentObjectId = tagCodec.decode(object.bytes).targetObjectId;
+    }
+  }
+
   static String _normalizeRemoteName(String name) {
     final trimmed = name.trim();
     if (trimmed.isEmpty) {
@@ -3886,6 +4047,47 @@ final class GitRepository {
     }
     referenceNames.sort();
     return referenceNames;
+  }
+
+  Future<List<String>> _listReferenceNames(String prefix) async {
+    final trimmed = prefix.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError.value(
+        prefix,
+        'prefix',
+        'Reference prefix must not be empty.',
+      );
+    }
+
+    final normalized = trimmed == 'HEAD'
+        ? 'HEAD'
+        : trimmed.startsWith('refs/')
+            ? trimmed
+            : 'refs/$trimmed';
+    final exactFile = File(resolveReferencePath(normalized));
+    if (await exactFile.exists()) {
+      return [normalized];
+    }
+
+    return _listReferenceNamesUnder(normalized);
+  }
+
+  static String _referenceShortName(String referenceName) {
+    if (referenceName == 'HEAD') {
+      return 'HEAD';
+    }
+    if (referenceName.startsWith('refs/heads/')) {
+      return referenceName.substring('refs/heads/'.length);
+    }
+    if (referenceName.startsWith('refs/tags/')) {
+      return referenceName.substring('refs/tags/'.length);
+    }
+    if (referenceName.startsWith('refs/remotes/')) {
+      return referenceName.substring('refs/remotes/'.length);
+    }
+    return referenceName.startsWith('refs/')
+        ? referenceName.substring('refs/'.length)
+        : referenceName;
   }
 
   static String? _matchRefSpecPattern(String pattern, String referenceName) {
@@ -5851,6 +6053,22 @@ final class GitRepository {
   }
 
   Future<GitObjectId?> _resolveRevisionBase(String baseSpec) async {
+    final reflogMatch = RegExp(r'^(.*)@\{(\d+)\}$').firstMatch(baseSpec.trim());
+    if (reflogMatch != null) {
+      final reflogReference = reflogMatch.group(1)!;
+      final entryIndex = int.parse(reflogMatch.group(2)!);
+      final normalizedReflogReference = reflogReference.isEmpty
+          ? 'HEAD'
+          : _normalizeReflogReferenceName(reflogReference);
+      final reflogEntries = await reflog(
+        referenceName: normalizedReflogReference,
+      );
+      if (entryIndex >= reflogEntries.length) {
+        return null;
+      }
+      return reflogEntries[entryIndex].newObjectId;
+    }
+
     if (GitObjectId.isValidHex(baseSpec)) {
       return GitObjectId.fromHex(baseSpec);
     }
@@ -5885,9 +6103,30 @@ final class GitRepository {
     return GitReference.symbolic('HEAD', referenceName).targetReferenceName!;
   }
 
+  static String _normalizeTagReferenceName(String tagName) {
+    final trimmed = tagName.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError.value(
+        tagName,
+        'tagName',
+        'Tag name must not be empty.',
+      );
+    }
+
+    final referenceName =
+        trimmed.startsWith('refs/tags/') ? trimmed : 'refs/tags/$trimmed';
+    return GitReference.symbolic('HEAD', referenceName).targetReferenceName!;
+  }
+
   static String _branchShortName(String referenceName) {
     return referenceName.startsWith('refs/heads/')
         ? referenceName.substring('refs/heads/'.length)
+        : referenceName;
+  }
+
+  static String _tagShortName(String referenceName) {
+    return referenceName.startsWith('refs/tags/')
+        ? referenceName.substring('refs/tags/'.length)
         : referenceName;
   }
 

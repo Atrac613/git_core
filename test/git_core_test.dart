@@ -458,6 +458,35 @@ void main() {
     });
   });
 
+  group('GitTagCodec', () {
+    test('encodes and decodes annotated tag objects', () {
+      final tag = GitTagObject(
+        targetObjectId: GitObjectId.fromHex(
+          '0123456789abcdef0123456789abcdef01234567',
+        ),
+        targetType: GitObjectType.commit,
+        name: 'v1.0.0',
+        tagger: const GitCommitSignature(
+          name: 'Alice Example',
+          email: 'alice@example.com',
+          timestampSeconds: 1700000000,
+          timezoneOffset: '+0900',
+        ),
+        message: 'Release 1.0',
+      );
+
+      final decoded = const GitTagCodec().decode(
+        const GitTagCodec().encode(tag),
+      );
+
+      expect(decoded.targetObjectId, tag.targetObjectId);
+      expect(decoded.targetType, GitObjectType.commit);
+      expect(decoded.name, 'v1.0.0');
+      expect(decoded.tagger.email, 'alice@example.com');
+      expect(decoded.message, 'Release 1.0');
+    });
+  });
+
   group('GitIndexCodec', () {
     test('encodes and decodes a version 2 index with extensions', () {
       final index = GitIndex(
@@ -1664,6 +1693,100 @@ void main() {
       expect(await repository.revParse('HEAD^'), firstCommitId);
       expect(await repository.revParse('HEAD~1'), firstCommitId);
       expect(await repository.revParse('HEAD~2'), isNull);
+    });
+
+    test('supports reflog selectors and tag peeling in revParse', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await repository.add(['README.md']);
+      final firstCommitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello world\n',
+      );
+      await repository.add(['README.md']);
+      final secondCommitId = await repository.commit(
+        author: _signature(1700000100),
+        message: 'Update README\n',
+      );
+
+      final annotatedTag = await repository.tag(
+        'v2',
+        message: 'Release 2',
+        tagger: _signature(1700000200),
+      );
+
+      expect(await repository.revParse('@{1}'), firstCommitId);
+      expect(await repository.revParse('main@{1}'), firstCommitId);
+      expect(await repository.revParse('v2'), annotatedTag.objectId);
+      expect(await repository.revParse('v2^0'), secondCommitId);
+    });
+
+    test('creates, lists, and resolves lightweight and annotated tags',
+        () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await repository.add(['README.md']);
+      final commitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      final lightweightTag = await repository.tag('v1');
+      final annotatedTag = await repository.tag(
+        'release/v1.0',
+        message: 'Release 1.0',
+        tagger: _signature(1700000100),
+      );
+      final tags = await repository.tags();
+      final references = await repository.references(
+        prefix: 'refs/tags',
+        peelTags: true,
+      );
+
+      expect(lightweightTag.annotated, isFalse);
+      expect(lightweightTag.objectId, commitId);
+      expect(annotatedTag.annotated, isTrue);
+      expect(annotatedTag.targetObjectId, commitId);
+      expect(annotatedTag.objectId, isNot(commitId));
+      expect(tags.map((tag) => tag.referenceName), [
+        'refs/tags/release/v1.0',
+        'refs/tags/v1',
+      ]);
+      expect(
+        tags.firstWhere((tag) => tag.name == 'release/v1.0').targetObjectId,
+        commitId,
+      );
+      expect(
+        references
+            .firstWhere(
+              (reference) =>
+                  reference.referenceName == 'refs/tags/release/v1.0',
+            )
+            .peeledObjectId,
+        commitId,
+      );
+      expect(
+        references
+            .firstWhere(
+              (reference) => reference.referenceName == 'refs/tags/v1',
+            )
+            .peeledObjectId,
+        commitId,
+      );
     });
 
     test('shows a resolved revision object', () async {
