@@ -132,7 +132,7 @@ print(head.name);
 - [ ] Merge and patch completeness
   Support unrelated histories, binary patch application, richer file mode
   transitions, and better non-text fallbacks for `merge(...)` and `apply(...)`.
-- [ ] Remote refspec and transport parity
+- [x] Remote refspec and transport parity
   Expand `push(...)` / `fetch(...)` refspec handling with wildcard and delete
   flows, then grow beyond filesystem remotes with transport abstraction that
   can support HTTP and SSH later.

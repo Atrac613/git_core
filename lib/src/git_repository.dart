@@ -159,11 +159,12 @@ final class GitRepository {
     await _initializeRepositoryLayout(repository.gitDirectoryPath);
 
     final normalizedRemoteName = _normalizeRemoteName(remoteName);
-    final remoteRepository = await _openFilesystemRemoteRepository(
+    final remoteTransport = await _openRemoteTransport(
       remoteUrl,
       basePath: Directory.current.path,
       operation: 'clone(...)',
     );
+    final remoteRepository = remoteTransport.repository;
     final remoteHeadReference = await remoteRepository.readReference('HEAD');
     final targetReferenceName = branchName == null
         ? remoteHeadReference?.targetReferenceName
@@ -593,11 +594,12 @@ final class GitRepository {
       throw StateError('Remote is not configured: $normalizedRemoteName.');
     }
 
-    final remoteRepository = await _openFilesystemRemoteRepository(
+    final remoteTransport = await _openRemoteTransport(
       configuredRemote.url,
       basePath: path,
       operation: 'fetch(...)',
     );
+    final remoteRepository = remoteTransport.repository;
     final mappings = await _expandFetchRefSpecs(
       refSpecs?.toList() ?? configuredRemote.fetchRefSpecs,
       remoteRepository,
@@ -661,7 +663,7 @@ final class GitRepository {
 
     return GitFetchResult(
       remoteName: normalizedRemoteName,
-      remoteUrl: configuredRemote.url,
+      remoteUrl: remoteTransport.remoteUrl,
       references: fetchedReferences,
       dryRun: dryRun,
     );
@@ -681,13 +683,14 @@ final class GitRepository {
       throw StateError('Remote is not configured: $normalizedRemoteName.');
     }
 
-    final remoteRepository = await _openFilesystemRemoteRepository(
-      configuredRemote.url,
+    final pushRemoteUrl = configuredRemote.pushUrl ?? configuredRemote.url;
+    final remoteTransport = await _openRemoteTransport(
+      pushRemoteUrl,
       basePath: path,
       operation: 'push(...)',
     );
+    final remoteRepository = remoteTransport.repository;
     final mappings = await _expandPushRefSpecs(
-      remoteRepository,
       refSpecs: refSpecs,
       force: force,
       commitCodec: commitCodec,
@@ -699,45 +702,64 @@ final class GitRepository {
       final previousObjectId = await remoteRepository.resolveReferenceObjectId(
         mapping.destinationReferenceName,
       );
-      final canFastForward = previousObjectId == null ||
-          previousObjectId == mapping.objectId ||
-          await _canFastForwardFetchedReference(
-            previousObjectId,
-            mapping.objectId,
-            remoteRepository: remoteRepository,
-            commitCodec: commitCodec,
-            cache: commitCache,
-          );
-      final forcedUpdate = previousObjectId != null &&
-          previousObjectId != mapping.objectId &&
-          !canFastForward;
-
       late final GitPushReferenceStatus status;
       var objectsPushed = 0;
-      if (previousObjectId == mapping.objectId) {
-        status = GitPushReferenceStatus.upToDate;
-      } else if (!mapping.force && forcedUpdate) {
-        status = GitPushReferenceStatus.rejected;
-      } else {
-        await _ensurePushDestinationSafe(
-          remoteRepository,
-          mapping.destinationReferenceName,
-        );
-        objectsPushed = await _copyReachableObjectsToRepository(
-          remoteRepository,
-          mapping.objectId,
-          dryRun: dryRun,
-          commitCodec: commitCodec,
-          treeCodec: treeCodec,
-        );
-        status = GitPushReferenceStatus.updated;
-        if (!dryRun) {
-          await remoteRepository.writeReference(
-            GitReference.direct(
-              mapping.destinationReferenceName,
-              mapping.objectId,
-            ),
+      var forcedUpdate = false;
+      if (mapping.isDeletion) {
+        if (previousObjectId == null) {
+          status = GitPushReferenceStatus.upToDate;
+        } else {
+          await _ensurePushDestinationSafe(
+            remoteRepository,
+            mapping.destinationReferenceName,
           );
+          status = GitPushReferenceStatus.deleted;
+          if (!dryRun) {
+            await remoteRepository.deleteReference(
+              mapping.destinationReferenceName,
+            );
+          }
+        }
+      } else if (previousObjectId == mapping.objectId) {
+        status = GitPushReferenceStatus.upToDate;
+      } else {
+        final objectId = mapping.objectId!;
+        final canFastForward = previousObjectId == null ||
+            previousObjectId == objectId ||
+            await _canFastForwardFetchedReference(
+              previousObjectId,
+              objectId,
+              remoteRepository: remoteRepository,
+              commitCodec: commitCodec,
+              cache: commitCache,
+            );
+        forcedUpdate = previousObjectId != null &&
+            previousObjectId != objectId &&
+            !canFastForward;
+
+        if (!mapping.force && forcedUpdate) {
+          status = GitPushReferenceStatus.rejected;
+        } else {
+          await _ensurePushDestinationSafe(
+            remoteRepository,
+            mapping.destinationReferenceName,
+          );
+          objectsPushed = await _copyReachableObjectsToRepository(
+            remoteRepository,
+            objectId,
+            dryRun: dryRun,
+            commitCodec: commitCodec,
+            treeCodec: treeCodec,
+          );
+          status = GitPushReferenceStatus.updated;
+          if (!dryRun) {
+            await remoteRepository.writeReference(
+              GitReference.direct(
+                mapping.destinationReferenceName,
+                objectId,
+              ),
+            );
+          }
         }
       }
 
@@ -756,7 +778,7 @@ final class GitRepository {
 
     return GitPushResult(
       remoteName: normalizedRemoteName,
-      remoteUrl: configuredRemote.url,
+      remoteUrl: remoteTransport.remoteUrl,
       references: pushedReferences,
       dryRun: dryRun,
     );
@@ -790,11 +812,12 @@ final class GitRepository {
     final remoteReferenceName = 'refs/heads/$branchName';
     final remoteTrackingReferenceName =
         'refs/remotes/$normalizedRemoteName/$branchName';
-    final remoteRepository = await _openFilesystemRemoteRepository(
+    final remoteTransport = await _openRemoteTransport(
       configuredRemote.url,
       basePath: path,
       operation: 'pull(...)',
     );
+    final remoteRepository = remoteTransport.repository;
     final fetchResult = await fetch(
       normalizedRemoteName,
       refSpecs: [
@@ -3267,35 +3290,16 @@ final class GitRepository {
     );
   }
 
-  static Future<GitRepository> _openFilesystemRemoteRepository(
+  static Future<_GitRemoteTransport> _openRemoteTransport(
     String remoteUrl, {
     required String basePath,
     required String operation,
   }) async {
-    final trimmedUrl = remoteUrl.trim();
-    if (trimmedUrl.isEmpty) {
-      throw StateError('Remote URL must not be empty.');
-    }
-
-    late final String remotePath;
-    if (trimmedUrl.startsWith('file://')) {
-      remotePath = Uri.parse(trimmedUrl).toFilePath(
-        windows: Platform.isWindows,
-      );
-    } else if (trimmedUrl.contains('://')) {
-      throw UnsupportedError(
-        'Only filesystem remotes are supported by $operation.',
-      );
-    } else {
-      remotePath =
-          p.isAbsolute(trimmedUrl) ? trimmedUrl : p.join(basePath, trimmedUrl);
-    }
-
-    final repository = await GitRepository.discover(remotePath);
-    if (repository == null) {
-      throw StateError('Could not discover remote repository at $remoteUrl.');
-    }
-    return repository;
+    return _GitRemoteTransport.open(
+      remoteUrl,
+      basePath: basePath,
+      operation: operation,
+    );
   }
 
   Future<List<_GitFetchMapping>> _expandFetchRefSpecs(
@@ -3379,56 +3383,116 @@ final class GitRepository {
     return mappings;
   }
 
-  Future<List<_GitFetchMapping>> _expandPushRefSpecs(
-    GitRepository remoteRepository, {
+  Future<List<_GitPushMapping>> _expandPushRefSpecs({
     Iterable<GitRefSpec>? refSpecs,
     required bool force,
     required GitCommitCodec commitCodec,
   }) async {
     final effectiveRefSpecs =
         refSpecs?.toList() ?? await _defaultPushRefSpecs();
-    final mappings = <_GitFetchMapping>[];
+    final mappingsByDestination = <String, _GitPushMapping>{};
+    final localReferenceNames = await _listReferenceNamesUnder('refs');
 
     for (final refSpec in effectiveRefSpecs) {
       final source = refSpec.source;
       if (source == null) {
-        throw UnsupportedError(
-          'Deleting remote refs through push refspecs is not yet supported.',
+        final destination = refSpec.destination;
+        if (destination == null) {
+          throw ArgumentError.value(
+            refSpec,
+            'refSpecs',
+            'Delete push refspecs require a destination reference.',
+          );
+        }
+        if (destination.contains('*')) {
+          throw UnsupportedError(
+            'Wildcard delete push refspecs are not yet supported.',
+          );
+        }
+
+        final destinationReferenceName =
+            _normalizePushDestinationReferenceName(destination);
+        mappingsByDestination[destinationReferenceName] = _GitPushMapping(
+          sourceReferenceName: null,
+          destinationReferenceName: destinationReferenceName,
+          objectId: null,
+          force: force || refSpec.force,
         );
+        continue;
       }
-      if (source.contains('*') ||
-          (refSpec.destination != null && refSpec.destination!.contains('*'))) {
-        throw UnsupportedError(
-          'Wildcard push refspecs are not yet supported.',
-        );
+
+      final normalizedSource = source.trim();
+      final sourceHasWildcard = normalizedSource.contains('*');
+      final destination = refSpec.destination;
+      final destinationHasWildcard = destination?.contains('*') ?? false;
+      if (sourceHasWildcard || destinationHasWildcard) {
+        final sourcePattern = _normalizePushSourcePattern(normalizedSource);
+        final destinationPattern = destination == null
+            ? sourcePattern
+            : _normalizePushDestinationPattern(destination);
+        final normalizedDestinationHasWildcard =
+            destinationPattern.contains('*');
+        if (!sourcePattern.contains('*') || !normalizedDestinationHasWildcard) {
+          throw UnsupportedError(
+            'Wildcard push refspecs require matching source and destination wildcards.',
+          );
+        }
+
+        for (final sourceReferenceName in localReferenceNames) {
+          final wildcardValue = _matchRefSpecPattern(
+            sourcePattern,
+            sourceReferenceName,
+          );
+          if (wildcardValue == null) {
+            continue;
+          }
+
+          final objectId = await resolveReferenceObjectId(sourceReferenceName);
+          if (objectId == null) {
+            continue;
+          }
+
+          final destinationReferenceName = _expandRefSpecPattern(
+            destinationPattern,
+            wildcardValue,
+          );
+          mappingsByDestination[destinationReferenceName] = _GitPushMapping(
+            sourceReferenceName: sourceReferenceName,
+            destinationReferenceName: destinationReferenceName,
+            objectId: objectId,
+            force: force || refSpec.force,
+          );
+        }
+        continue;
       }
 
       final resolvedSource = await _resolvePushSource(
-        source,
+        normalizedSource,
         commitCodec: commitCodec,
       );
       final destinationReferenceName = refSpec.destination == null
           ? resolvedSource.defaultDestinationReferenceName
           : _normalizePushDestinationReferenceName(refSpec.destination!);
-      mappings.add(
-        _GitFetchMapping(
-          sourceReferenceName: resolvedSource.sourceReferenceName,
-          destinationReferenceName: destinationReferenceName,
-          objectId: resolvedSource.objectId,
-          force: force || refSpec.force,
-        ),
+      mappingsByDestination[destinationReferenceName] = _GitPushMapping(
+        sourceReferenceName: resolvedSource.sourceReferenceName,
+        destinationReferenceName: destinationReferenceName,
+        objectId: resolvedSource.objectId,
+        force: force || refSpec.force,
       );
     }
 
-    mappings.sort((left, right) {
-      final destinationComparison = left.destinationReferenceName.compareTo(
-        right.destinationReferenceName,
-      );
-      if (destinationComparison != 0) {
-        return destinationComparison;
-      }
-      return left.sourceReferenceName.compareTo(right.sourceReferenceName);
-    });
+    final mappings = mappingsByDestination.values.toList()
+      ..sort((left, right) {
+        final destinationComparison = left.destinationReferenceName.compareTo(
+          right.destinationReferenceName,
+        );
+        if (destinationComparison != 0) {
+          return destinationComparison;
+        }
+        return (left.sourceReferenceName ?? '').compareTo(
+          right.sourceReferenceName ?? '',
+        );
+      });
     return mappings;
   }
 
@@ -3512,6 +3576,30 @@ final class GitRepository {
         destination,
         'destination',
         'Push destination must not be empty.',
+      );
+    }
+    return trimmed.startsWith('refs/') ? trimmed : 'refs/heads/$trimmed';
+  }
+
+  static String _normalizePushSourcePattern(String sourcePattern) {
+    final trimmed = sourcePattern.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError.value(
+        sourcePattern,
+        'sourcePattern',
+        'Push source pattern must not be empty.',
+      );
+    }
+    return trimmed.startsWith('refs/') ? trimmed : 'refs/heads/$trimmed';
+  }
+
+  static String _normalizePushDestinationPattern(String destinationPattern) {
+    final trimmed = destinationPattern.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError.value(
+        destinationPattern,
+        'destinationPattern',
+        'Push destination pattern must not be empty.',
       );
     }
     return trimmed.startsWith('refs/') ? trimmed : 'refs/heads/$trimmed';
@@ -6895,6 +6983,51 @@ final class _GitConfigSection {
   }
 }
 
+final class _GitRemoteTransport {
+  const _GitRemoteTransport._({
+    required this.remoteUrl,
+    required this.repository,
+  });
+
+  static Future<_GitRemoteTransport> open(
+    String remoteUrl, {
+    required String basePath,
+    required String operation,
+  }) async {
+    final trimmedUrl = remoteUrl.trim();
+    if (trimmedUrl.isEmpty) {
+      throw StateError('Remote URL must not be empty.');
+    }
+
+    late final String remotePath;
+    if (trimmedUrl.startsWith('file://')) {
+      remotePath = Uri.parse(trimmedUrl).toFilePath(
+        windows: Platform.isWindows,
+      );
+    } else if (trimmedUrl.contains('://')) {
+      throw UnsupportedError(
+        'Only filesystem remotes are supported by $operation.',
+      );
+    } else {
+      remotePath =
+          p.isAbsolute(trimmedUrl) ? trimmedUrl : p.join(basePath, trimmedUrl);
+    }
+
+    final repository = await GitRepository.discover(remotePath);
+    if (repository == null) {
+      throw StateError('Could not discover remote repository at $remoteUrl.');
+    }
+
+    return _GitRemoteTransport._(
+      remoteUrl: trimmedUrl,
+      repository: repository,
+    );
+  }
+
+  final String remoteUrl;
+  final GitRepository repository;
+}
+
 final class _GitFetchMapping {
   const _GitFetchMapping({
     required this.sourceReferenceName,
@@ -6907,4 +7040,20 @@ final class _GitFetchMapping {
   final String destinationReferenceName;
   final GitObjectId objectId;
   final bool force;
+}
+
+final class _GitPushMapping {
+  const _GitPushMapping({
+    required this.sourceReferenceName,
+    required this.destinationReferenceName,
+    required this.objectId,
+    required this.force,
+  });
+
+  final String? sourceReferenceName;
+  final String destinationReferenceName;
+  final GitObjectId? objectId;
+  final bool force;
+
+  bool get isDeletion => objectId == null;
 }

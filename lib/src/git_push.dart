@@ -2,6 +2,7 @@ import 'git_object_id.dart';
 
 enum GitPushReferenceStatus {
   updated,
+  deleted,
   upToDate,
   rejected,
 }
@@ -17,10 +18,10 @@ final class GitPushedReference {
     this.objectsPushed = 0,
   });
 
-  final String sourceReferenceName;
+  final String? sourceReferenceName;
   final String destinationReferenceName;
   final GitPushReferenceStatus status;
-  final GitObjectId objectId;
+  final GitObjectId? objectId;
   final GitObjectId? previousObjectId;
   final bool forced;
   final int objectsPushed;

@@ -313,6 +313,15 @@ void main() {
       expect(refSpec.destination, isNull);
       expect(refSpec.storageValue, 'refs/tags/v1.0');
     });
+
+    test('parses delete refspecs', () {
+      final refSpec = GitRefSpec.parse(':refs/heads/feature');
+
+      expect(refSpec.force, isFalse);
+      expect(refSpec.source, isNull);
+      expect(refSpec.destination, 'refs/heads/feature');
+      expect(refSpec.storageValue, ':refs/heads/feature');
+    });
   });
 
   group('GitDiffCodec', () {
@@ -3355,6 +3364,170 @@ void main() {
       expect(await remoteRepository.resolveReferenceObjectId('refs/heads/main'),
           isNull);
       expect(await remoteRepository.readLooseObject(commitId), isNull);
+    });
+
+    test('supports deleting remote refs through push refspecs', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      final remoteRepository = remoteFixture.repository;
+      final readme = File(p.join(localFixture.workTree.path, 'README.md'));
+
+      await readme.writeAsString('hello\n');
+      await localRepository.add(['README.md']);
+      final commitId = await localRepository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+      await localRepository.branch('feature');
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+
+      await localRepository.push(
+        'origin',
+        refSpecs: [
+          GitRefSpec.parse('refs/heads/main:refs/heads/main'),
+          GitRefSpec.parse('refs/heads/feature:refs/heads/feature'),
+        ],
+      );
+
+      final deleteResult = await localRepository.push(
+        'origin',
+        refSpecs: [GitRefSpec.parse(':refs/heads/feature')],
+      );
+      final secondDeleteResult = await localRepository.push(
+        'origin',
+        refSpecs: [GitRefSpec.parse(':refs/heads/feature')],
+      );
+
+      expect(
+        await remoteRepository.resolveReferenceObjectId('refs/heads/main'),
+        commitId,
+      );
+      expect(
+        deleteResult.references.single.status,
+        GitPushReferenceStatus.deleted,
+      );
+      expect(deleteResult.references.single.sourceReferenceName, isNull);
+      expect(deleteResult.references.single.objectId, isNull);
+      expect(
+        await remoteRepository.resolveReferenceObjectId('refs/heads/feature'),
+        isNull,
+      );
+      expect(
+        secondDeleteResult.references.single.status,
+        GitPushReferenceStatus.upToDate,
+      );
+    });
+
+    test('supports wildcard push refspecs', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      final remoteRepository = remoteFixture.repository;
+      final readme = File(p.join(localFixture.workTree.path, 'README.md'));
+
+      await readme.writeAsString('base\n');
+      await localRepository.add(['README.md']);
+      final baseCommitId = await localRepository.commit(
+        author: _signature(1700000000),
+        message: 'Base commit\n',
+      );
+      await localRepository.branch('feature');
+
+      await readme.writeAsString('feature\n');
+      final featureIndex = await localRepository.add(['README.md']);
+      final featureCommitId = await localRepository.commitIndex(
+        featureIndex,
+        author: _signature(1700000100),
+        message: 'Feature commit\n',
+        referenceName: 'refs/heads/feature',
+        parents: [baseCommitId],
+      );
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+
+      final result = await localRepository.push(
+        'origin',
+        refSpecs: [GitRefSpec.parse('refs/heads/*:refs/heads/*')],
+      );
+
+      expect(
+        result.references
+            .map((reference) => reference.destinationReferenceName),
+        orderedEquals([
+          'refs/heads/feature',
+          'refs/heads/main',
+        ]),
+      );
+      expect(
+        result.references.map((reference) => reference.status),
+        everyElement(GitPushReferenceStatus.updated),
+      );
+      expect(
+        await remoteRepository.resolveReferenceObjectId('refs/heads/main'),
+        baseCommitId,
+      );
+      expect(
+        await remoteRepository.resolveReferenceObjectId('refs/heads/feature'),
+        featureCommitId,
+      );
+    });
+
+    test('uses pushUrl when pushing to a configured remote', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final fetchRemoteFixture = await _createBareRepository();
+      final pushRemoteFixture = await _createBareRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => fetchRemoteFixture.directory.delete(recursive: true));
+      addTearDown(() => pushRemoteFixture.directory.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      await File(p.join(localFixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await localRepository.add(['README.md']);
+      final commitId = await localRepository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: fetchRemoteFixture.directory.path,
+          pushUrl: pushRemoteFixture.directory.path,
+        ),
+      );
+
+      final result = await localRepository.push('origin');
+
+      expect(result.remoteUrl, pushRemoteFixture.directory.path);
+      expect(
+        await pushRemoteFixture.repository
+            .resolveReferenceObjectId('refs/heads/main'),
+        commitId,
+      );
+      expect(
+        await fetchRemoteFixture.repository
+            .resolveReferenceObjectId('refs/heads/main'),
+        isNull,
+      );
     });
 
     test('rejects non-fast-forward pushes unless forced', () async {
