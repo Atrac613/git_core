@@ -2158,6 +2158,75 @@ void main() {
       expect(await file.readAsBytes(), [0, 1, 2, 4]);
     });
 
+    test(
+        'returns conflicts instead of unsupported for text patches on binary files',
+        () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final file = File(p.join(fixture.workTree.path, 'README.md'));
+      await file.writeAsBytes([0, 1, 2, 3]);
+
+      final result = await repository.apply([
+        GitDiffEntry(
+          path: 'README.md',
+          changeType: GitDiffChangeType.modified,
+          oldMode: '100644',
+          newMode: '100644',
+          hunks: const [
+            GitDiffHunk(
+              oldStart: 1,
+              oldLineCount: 1,
+              newStart: 1,
+              newLineCount: 1,
+              lines: [
+                GitDiffLine(
+                  type: GitDiffLineType.deletion,
+                  text: 'hello\n',
+                ),
+                GitDiffLine(
+                  type: GitDiffLineType.addition,
+                  text: 'world\n',
+                ),
+              ],
+            ),
+          ],
+        ),
+      ]);
+
+      expect(result.hasConflicts, isTrue);
+      expect(result.hasUnsupported, isFalse);
+      expect(result.files.single.status, GitApplyStatus.conflict);
+      expect(result.files.single.message, contains('interpreted as text'));
+    });
+
+    test(
+        'returns conflicts instead of unsupported when binary patch data is missing',
+        () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final file = File(p.join(fixture.workTree.path, 'image.bin'));
+      await file.writeAsBytes([0, 1, 2, 3]);
+
+      final result = await repository.apply([
+        const GitDiffEntry(
+          path: 'image.bin',
+          changeType: GitDiffChangeType.modified,
+          oldMode: '100644',
+          newMode: '100644',
+          binary: true,
+        ),
+      ]);
+
+      expect(result.hasConflicts, isTrue);
+      expect(result.hasUnsupported, isFalse);
+      expect(result.files.single.status, GitApplyStatus.conflict);
+      expect(result.files.single.message, contains('Binary patch data'));
+    });
+
     test('applies a modified text patch to the working tree', () async {
       final fixture = await _createWorkTreeRepository();
       addTearDown(() => fixture.workTree.delete(recursive: true));

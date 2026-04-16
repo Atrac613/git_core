@@ -30,9 +30,11 @@ and unified diff parsing/encoding through `GitDiffCodec` plus focused
 reading, and `GitCommitSignature` date override helpers, plus remote
 configuration and remote-tracking ref helpers, plus filesystem-remote
 `fetch(...)` / `push(...)` / fast-forward `pull(...)` plumbing plus basic
-filesystem `clone(...)` and text-oriented `merge(...)`, including pack-backed
-repository object reads, pack import/export flows, and missing-object transfer
-negotiation for filesystem remotes, rather than shelling out to the Git CLI.
+filesystem `clone(...)`, static HTTP fetch/clone/pull support for
+`update-server-info` style repositories, and text-oriented `merge(...)`,
+including pack-backed repository object reads, pack import/export flows,
+missing-object transfer negotiation for filesystem remotes, and conflict-first
+patch fallback behavior, rather than shelling out to the Git CLI.
 
 ## Initial API
 

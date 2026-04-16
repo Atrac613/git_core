@@ -2454,10 +2454,8 @@ final class GitRepository {
         commitCodec: commitCodec,
         reflogCodec: reflogCodec,
       );
-    } else if (applyResult.status == GitStashApplyStatus.conflict) {
-      status = GitStashPopStatus.conflict;
     } else {
-      status = GitStashPopStatus.unsupported;
+      status = GitStashPopStatus.conflict;
     }
 
     return GitStashPopResult(
@@ -2558,9 +2556,7 @@ final class GitRepository {
     );
     if (!applyResult.success) {
       return GitStashApplyResult(
-        status: applyResult.hasUnsupported
-            ? GitStashApplyStatus.unsupported
-            : GitStashApplyStatus.conflict,
+        status: GitStashApplyStatus.conflict,
         referenceName: stashSelection?.referenceName ?? 'refs/stash',
         stashObjectId: stashObjectId,
         baseObjectId: baseObjectId,
@@ -5298,9 +5294,9 @@ final class GitRepository {
       return _GitApplyPlan(
         result: GitApplyFileResult(
           path: entry.path,
-          status: GitApplyStatus.unsupported,
+          status: GitApplyStatus.conflict,
           message:
-              'Patch modes other than regular files, executables, and symlinks are not yet supported.',
+              'Patch modes other than regular files, executables, and symlinks cannot be applied automatically.',
         ),
       );
     }
@@ -5314,8 +5310,8 @@ final class GitRepository {
       return _GitApplyPlan(
         result: GitApplyFileResult(
           path: entry.path,
-          status: GitApplyStatus.unsupported,
-          message: 'Patch application does not target directories.',
+          status: GitApplyStatus.conflict,
+          message: 'Patch application cannot replace a directory in-place.',
         ),
       );
     }
@@ -5350,9 +5346,9 @@ final class GitRepository {
       return _GitApplyPlan(
         result: GitApplyFileResult(
           path: entry.path,
-          status: GitApplyStatus.unsupported,
+          status: GitApplyStatus.conflict,
           message:
-              'Patch application currently supports UTF-8 text files and symlink targets only.',
+              'Current file contents could not be interpreted as text for this patch.',
         ),
       );
     }
@@ -5409,8 +5405,8 @@ final class GitRepository {
       return _GitApplyPlan(
         result: GitApplyFileResult(
           path: entry.path,
-          status: GitApplyStatus.unsupported,
-          message: 'Patch application does not target directories.',
+          status: GitApplyStatus.conflict,
+          message: 'Patch application cannot replace a directory in-place.',
         ),
       );
     }
@@ -5443,7 +5439,7 @@ final class GitRepository {
           return _GitApplyPlan(
             result: GitApplyFileResult(
               path: entry.path,
-              status: GitApplyStatus.unsupported,
+              status: GitApplyStatus.conflict,
               message: 'Binary patch data was not available for this entry.',
             ),
           );
@@ -5463,7 +5459,7 @@ final class GitRepository {
           return _GitApplyPlan(
             result: GitApplyFileResult(
               path: entry.path,
-              status: GitApplyStatus.unsupported,
+              status: GitApplyStatus.conflict,
               message: 'Binary patch data was not available for this entry.',
             ),
           );
@@ -5493,7 +5489,7 @@ final class GitRepository {
           return _GitApplyPlan(
             result: GitApplyFileResult(
               path: entry.path,
-              status: GitApplyStatus.unsupported,
+              status: GitApplyStatus.conflict,
               message: 'Binary patch data was not available for this entry.',
             ),
           );
@@ -5552,9 +5548,9 @@ final class GitRepository {
       return _GitApplyPlan(
         result: GitApplyFileResult(
           path: entry.path,
-          status: GitApplyStatus.unsupported,
+          status: GitApplyStatus.conflict,
           message:
-              '3-way patch application currently supports UTF-8 text files only.',
+              '3-way patch application could not decode the recorded base as text.',
         ),
       );
     }
