@@ -252,6 +252,93 @@ void main() {
     });
   });
 
+  group('GitDiffCodec', () {
+    test('encodes and decodes unified diff entries', () {
+      final entries = [
+        GitDiffEntry(
+          path: 'README.md',
+          changeType: GitDiffChangeType.modified,
+          oldMode: '100644',
+          newMode: '100644',
+          oldObjectId: GitObjectId.fromHex(
+            '0123456789abcdef0123456789abcdef01234567',
+          ),
+          newObjectId: GitObjectId.fromHex(
+            '89abcdef0123456789abcdef0123456789abcdef',
+          ),
+          hunks: const [
+            GitDiffHunk(
+              oldStart: 1,
+              oldLineCount: 1,
+              newStart: 1,
+              newLineCount: 2,
+              lines: [
+                GitDiffLine(
+                  type: GitDiffLineType.context,
+                  text: 'hello\n',
+                ),
+                GitDiffLine(
+                  type: GitDiffLineType.addition,
+                  text: 'world\n',
+                ),
+              ],
+            ),
+          ],
+        ),
+        GitDiffEntry(
+          path: 'notes.txt',
+          changeType: GitDiffChangeType.added,
+          newMode: '100644',
+          newObjectId: GitObjectId.fromHex(
+            '1111111111111111111111111111111111111111',
+          ),
+          hunks: const [
+            GitDiffHunk(
+              oldStart: 1,
+              oldLineCount: 0,
+              newStart: 1,
+              newLineCount: 1,
+              lines: [
+                GitDiffLine(
+                  type: GitDiffLineType.addition,
+                  text: 'new\n',
+                ),
+              ],
+            ),
+          ],
+        ),
+      ];
+
+      final codec = const GitDiffCodec();
+      final decoded = codec.decode(codec.encode(entries));
+
+      expect(decoded, hasLength(2));
+      expect(decoded.first.path, 'README.md');
+      expect(decoded.first.changeType, GitDiffChangeType.modified);
+      expect(decoded.first.oldMode, '100644');
+      expect(decoded.first.newMode, '100644');
+      expect(decoded.first.oldObjectId, entries.first.oldObjectId);
+      expect(decoded.first.newObjectId, entries.first.newObjectId);
+      expect(
+        decoded.first.hunks.single.lines.map((line) => (line.type, line.text)),
+        orderedEquals([
+          (GitDiffLineType.context, 'hello\n'),
+          (GitDiffLineType.addition, 'world\n'),
+        ]),
+      );
+      expect(decoded.last.path, 'notes.txt');
+      expect(decoded.last.changeType, GitDiffChangeType.added);
+      expect(decoded.last.oldMode, isNull);
+      expect(decoded.last.newMode, '100644');
+      expect(
+        decoded.last.hunks.single.lines.map((line) => (line.type, line.text)),
+        orderedEquals([
+          (GitDiffLineType.addition, 'new\n'),
+        ]),
+      );
+    });
+  });
+
   group('GitIndexCodec', () {
     test('encodes and decodes a version 2 index with extensions', () {
       final index = GitIndex(
@@ -1331,6 +1418,734 @@ void main() {
       expect(object.type, GitObjectType.commit);
     });
 
+    test('builds a staged diff against HEAD', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\nworld\n',
+      );
+      await repository.add(['README.md']);
+
+      final entries = await repository.diff(staged: true);
+
+      expect(entries, hasLength(1));
+      expect(entries.single.path, 'README.md');
+      expect(entries.single.changeType, GitDiffChangeType.modified);
+      expect(entries.single.binary, isFalse);
+      expect(entries.single.hunks, hasLength(1));
+      expect(
+        entries.single.hunks.single.lines.map((line) => (line.type, line.text)),
+        orderedEquals([
+          (GitDiffLineType.context, 'hello\n'),
+          (GitDiffLineType.addition, 'world\n'),
+        ]),
+      );
+    });
+
+    test('builds an unstaged diff against the index', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'goodbye\n',
+      );
+
+      final entries = await repository.diff();
+
+      expect(entries, hasLength(1));
+      expect(entries.single.path, 'README.md');
+      expect(entries.single.changeType, GitDiffChangeType.modified);
+      expect(entries.single.binary, isFalse);
+      expect(
+        entries.single.hunks.single.lines.map((line) => (line.type, line.text)),
+        orderedEquals([
+          (GitDiffLineType.deletion, 'hello\n'),
+          (GitDiffLineType.addition, 'goodbye\n'),
+        ]),
+      );
+    });
+
+    test('optionally includes untracked files in work tree diffs', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, 'notes.txt')).writeAsString(
+        'untracked\n',
+      );
+
+      expect(await repository.diff(), isEmpty);
+
+      final entries = await repository.diff(includeUntracked: true);
+
+      expect(entries, hasLength(1));
+      expect(entries.single.path, 'notes.txt');
+      expect(entries.single.changeType, GitDiffChangeType.added);
+      expect(
+        entries.single.hunks.single.lines.map((line) => (line.type, line.text)),
+        orderedEquals([
+          (GitDiffLineType.addition, 'untracked\n'),
+        ]),
+      );
+    });
+
+    test('marks binary changes without generating hunks', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final file = File(p.join(fixture.workTree.path, 'image.bin'));
+      await file.writeAsBytes([0, 1, 2, 3]);
+      await repository.add(['image.bin']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Add binary file\n',
+      );
+
+      await file.writeAsBytes([0, 1, 2, 4]);
+
+      final entries = await repository.diff();
+
+      expect(entries, hasLength(1));
+      expect(entries.single.path, 'image.bin');
+      expect(entries.single.binary, isTrue);
+      expect(entries.single.hunks, isEmpty);
+    });
+
+    test('applies a modified text patch to the working tree', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('hello\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await readme.writeAsString('hello\nworld\n');
+      final patch = await repository.diff();
+
+      await readme.writeAsString('hello\n');
+      final result = await repository.apply(patch);
+
+      expect(result.success, isTrue);
+      expect(await readme.readAsString(), 'hello\nworld\n');
+    });
+
+    test('applies added and deleted file patches atomically', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final obsolete = File(p.join(fixture.workTree.path, 'obsolete.txt'));
+      final notes = File(p.join(fixture.workTree.path, 'notes.txt'));
+      await obsolete.writeAsString('old\n');
+      await repository.add(['obsolete.txt']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Track obsolete file\n',
+      );
+
+      await obsolete.delete();
+      await notes.writeAsString('new\n');
+      final patch = await repository.diff(includeUntracked: true);
+
+      await obsolete.writeAsString('old\n');
+      await notes.delete();
+      final result = await repository.apply(patch);
+
+      expect(result.success, isTrue);
+      expect(await obsolete.exists(), isFalse);
+      expect(await notes.readAsString(), 'new\n');
+    });
+
+    test('reports conflicts without partially writing files', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      final notes = File(p.join(fixture.workTree.path, 'notes.txt'));
+      await readme.writeAsString('hello\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await readme.writeAsString('hello\nworld\n');
+      await notes.writeAsString('new\n');
+      final patch = await repository.diff(includeUntracked: true);
+
+      await readme.writeAsString('different\n');
+      await notes.delete();
+      final result = await repository.apply(patch);
+
+      expect(result.success, isFalse);
+      expect(result.hasConflicts, isTrue);
+      expect(
+        result.files.firstWhere((file) => file.path == 'README.md').status,
+        GitApplyStatus.conflict,
+      );
+      expect(await readme.readAsString(), 'different\n');
+      expect(await notes.exists(), isFalse);
+    });
+
+    test('supports check-only patch validation', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('hello\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await readme.writeAsString('hello\nworld\n');
+      final patch = await repository.diff();
+
+      await readme.writeAsString('hello\n');
+      final result = await repository.apply(
+        patch,
+        check: true,
+      );
+
+      expect(result.success, isTrue);
+      expect(result.check, isTrue);
+      expect(await readme.readAsString(), 'hello\n');
+    });
+
+    test('supports clean 3-way patch application for non-overlapping edits',
+        () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('one\ntwo\nthree\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await readme.writeAsString('one\ntwo incoming\nthree\n');
+      final patch = await repository.diff();
+
+      await readme.writeAsString('one\ntwo\nthree ours\n');
+      final result = await repository.apply(
+        patch,
+        threeWay: true,
+      );
+
+      expect(result.success, isTrue);
+      expect(
+        result.files.single.mergedText,
+        'one\ntwo incoming\nthree ours\n',
+      );
+      expect(await readme.readAsString(), 'one\ntwo incoming\nthree ours\n');
+    });
+
+    test('returns structured conflicts for overlapping 3-way edits', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('one\ntwo\nthree\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await readme.writeAsString('one\ntwo incoming\nthree\n');
+      final patch = await repository.diff();
+
+      await readme.writeAsString('one\ntwo ours\nthree\n');
+      final result = await repository.apply(
+        patch,
+        threeWay: true,
+      );
+
+      expect(result.success, isFalse);
+      expect(result.hasConflicts, isTrue);
+      expect(result.files.single.conflicts, hasLength(1));
+      expect(result.files.single.conflicts.single.startLine, 2);
+      expect(result.files.single.conflicts.single.baseText, 'two\n');
+      expect(result.files.single.conflicts.single.currentText, 'two ours\n');
+      expect(
+          result.files.single.conflicts.single.incomingText, 'two incoming\n');
+      expect(await readme.readAsString(), 'one\ntwo ours\nthree\n');
+    });
+
+    test('applies a raw unified diff patch string', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final codec = const GitDiffCodec();
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('hello\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await readme.writeAsString('hello\nworld\n');
+      final patchText = codec.encode(await repository.diff());
+
+      await readme.writeAsString('hello\n');
+      final result = await repository.applyPatch(patchText);
+
+      expect(result.success, isTrue);
+      expect(await readme.readAsString(), 'hello\nworld\n');
+    });
+
+    test('reports matching root gitignore rules', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, '.gitignore')).writeAsString(
+        '*.log\n',
+      );
+
+      final matches = await repository.checkIgnore([
+        'debug.log',
+        'README.md',
+      ]);
+
+      expect(matches, hasLength(1));
+      expect(matches.single.path, 'debug.log');
+      expect(matches.single.pattern, '*.log');
+      expect(matches.single.source, '.gitignore');
+      expect(matches.single.lineNumber, 1);
+    });
+
+    test('respects nested gitignore rules relative to their directory',
+        () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await Directory(p.join(fixture.workTree.path, 'lib')).create();
+      await File(p.join(fixture.workTree.path, 'lib', '.gitignore'))
+          .writeAsString('generated.dart\n');
+
+      final matches = await repository.checkIgnore([
+        'lib/generated.dart',
+        'generated.dart',
+      ]);
+
+      expect(matches, hasLength(1));
+      expect(matches.single.path, 'lib/generated.dart');
+      expect(matches.single.pattern, 'generated.dart');
+      expect(matches.single.source, 'lib/.gitignore');
+      expect(matches.single.lineNumber, 1);
+    });
+
+    test('supports negation overriding info exclude rules', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(
+        p.join(fixture.workTree.path, '.gitignore'),
+      ).writeAsString('!keep.tmp\n');
+      await File(
+        p.join(
+          fixture.workTree.path,
+          '.git',
+          'info',
+          'exclude',
+        ),
+      ).writeAsString('*.tmp\n');
+
+      final matches = await repository.checkIgnore([
+        'drop.tmp',
+        'keep.tmp',
+      ]);
+
+      expect(matches, hasLength(1));
+      expect(matches.single.path, 'drop.tmp');
+      expect(matches.single.pattern, '*.tmp');
+      expect(matches.single.source, '.git/info/exclude');
+      expect(matches.single.lineNumber, 1);
+    });
+
+    test('keeps descendants ignored when their parent directory is ignored',
+        () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, '.gitignore')).writeAsString(
+        'build/\n!build/keep.txt\n',
+      );
+
+      final matches = await repository.checkIgnore(['build/keep.txt']);
+
+      expect(matches, hasLength(1));
+      expect(matches.single.path, 'build/keep.txt');
+      expect(matches.single.pattern, 'build/');
+      expect(matches.single.source, '.gitignore');
+      expect(matches.single.lineNumber, 1);
+    });
+
+    test('logs reachable commits from a revision', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await repository.add(['README.md']);
+      final firstCommitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello world\n',
+      );
+      await repository.add(['README.md']);
+      final secondCommitId = await repository.commit(
+        author: _signature(1700000100),
+        message: 'Update README\n',
+      );
+
+      final entries = await repository.log('HEAD');
+      final limitedEntries = await repository.log('HEAD', maxCount: 1);
+
+      expect(
+        entries.map((entry) => entry.objectId),
+        orderedEquals([secondCommitId, firstCommitId]),
+      );
+      expect(entries.first.commit.message, 'Update README\n');
+      expect(
+        limitedEntries.map((entry) => entry.objectId),
+        orderedEquals([secondCommitId]),
+      );
+    });
+
+    test('walks first-parent history and resolves merge bases', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'base\n',
+      );
+      await repository.add(['README.md']);
+      final baseCommitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'Base commit\n',
+      );
+
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'main\n',
+      );
+      final mainIndex = await repository.add(['README.md']);
+      final mainCommitId = await repository.commitIndex(
+        mainIndex,
+        author: _signature(1700000100),
+        message: 'Main change\n',
+        parents: [baseCommitId],
+      );
+
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'feature\n',
+      );
+      final featureIndex = await repository.add(['README.md']);
+      final featureCommitId = await repository.commitIndex(
+        featureIndex,
+        author: _signature(1700000200),
+        message: 'Feature change\n',
+        referenceName: 'refs/heads/feature',
+        parents: [baseCommitId],
+      );
+
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'merged\n',
+      );
+      final mergeIndex = await repository.add(['README.md']);
+      final mergeCommitId = await repository.commitIndex(
+        mergeIndex,
+        author: _signature(1700000300),
+        message: 'Merge feature\n',
+        referenceName: 'refs/heads/main',
+        parents: [mainCommitId, featureCommitId],
+      );
+
+      final logEntries = await repository.log('main');
+      final firstParentEntries =
+          await repository.log('main', firstParent: true);
+
+      expect(
+        logEntries.map((entry) => entry.objectId),
+        orderedEquals([
+          mergeCommitId,
+          mainCommitId,
+          featureCommitId,
+          baseCommitId,
+        ]),
+      );
+      expect(
+        firstParentEntries.map((entry) => entry.objectId),
+        orderedEquals([
+          mergeCommitId,
+          mainCommitId,
+          baseCommitId,
+        ]),
+      );
+      expect(
+        await repository.mergeBase(mainCommitId.hex, featureCommitId.hex),
+        baseCommitId,
+      );
+      expect(await repository.mergeBase('main', 'feature'), featureCommitId);
+    });
+
+    test('creates branches from a requested start point and lists them',
+        () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('base\n');
+      await repository.add(['README.md']);
+      final firstCommitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await readme.writeAsString('main\n');
+      await repository.add(['README.md']);
+      final secondCommitId = await repository.commit(
+        author: _signature(1700000100),
+        message: 'Main update\n',
+      );
+
+      final featureBranch = await repository.branch(
+        'feature',
+        startPoint: firstCommitId.hex,
+      );
+      final branches = await repository.branches();
+
+      expect(featureBranch.name, 'feature');
+      expect(featureBranch.referenceName, 'refs/heads/feature');
+      expect(featureBranch.objectId, firstCommitId);
+      expect(featureBranch.current, isFalse);
+      expect(branches.map((branch) => branch.name), ['feature', 'main']);
+      expect(
+        branches.firstWhere((branch) => branch.name == 'feature').objectId,
+        firstCommitId,
+      );
+      expect(
+        branches.firstWhere((branch) => branch.name == 'main').objectId,
+        secondCommitId,
+      );
+      expect(
+        branches.firstWhere((branch) => branch.name == 'main').current,
+        isTrue,
+      );
+    });
+
+    test('checks out an existing branch and refreshes the work tree', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('main\n');
+      await repository.add(['README.md']);
+      final baseCommitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await repository.branch('feature');
+      await readme.writeAsString('feature\n');
+      final featureIndex = await repository.add(['README.md']);
+      final featureCommitId = await repository.commitIndex(
+        featureIndex,
+        author: _signature(1700000100),
+        message: 'Feature commit\n',
+        referenceName: 'refs/heads/feature',
+        parents: [baseCommitId],
+      );
+
+      await readme.writeAsString('main\n');
+      await repository.add(['README.md']);
+
+      final result = await repository.checkout('feature');
+      final headReference = await repository.readReference('HEAD');
+      final status = await repository.status();
+
+      expect(result.objectId, featureCommitId);
+      expect(result.referenceName, 'refs/heads/feature');
+      expect(result.detached, isFalse);
+      expect(headReference, isNotNull);
+      expect(headReference!.targetReferenceName, 'refs/heads/feature');
+      expect(
+          await repository.resolveReferenceObjectId('HEAD'), featureCommitId);
+      expect(await readme.readAsString(), 'feature\n');
+      expect(status.isClean, isTrue);
+    });
+
+    test('creates and checks out a new branch from HEAD', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await repository.add(['README.md']);
+      final commitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      final result = await repository.checkout(
+        'topic',
+        create: true,
+      );
+      final headReference = await repository.readReference('HEAD');
+      final topicReference = await repository.readReference('refs/heads/topic');
+
+      expect(result.objectId, commitId);
+      expect(result.referenceName, 'refs/heads/topic');
+      expect(result.detached, isFalse);
+      expect(headReference, isNotNull);
+      expect(headReference!.targetReferenceName, 'refs/heads/topic');
+      expect(topicReference, isNotNull);
+      expect(topicReference!.objectId, commitId);
+    });
+
+    test('supports detached HEAD checkouts', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await repository.add(['README.md']);
+      final commitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      final result = await repository.checkout(commitId.hex);
+      final headReference = await repository.readReference('HEAD');
+
+      expect(result.objectId, commitId);
+      expect(result.referenceName, isNull);
+      expect(result.detached, isTrue);
+      expect(headReference, isNotNull);
+      expect(headReference!.isDirect, isTrue);
+      expect(headReference.objectId, commitId);
+    });
+
+    test('rejects checkout when tracked changes are present', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('hello\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+      await repository.branch('feature');
+
+      await readme.writeAsString('dirty\n');
+
+      expect(
+        repository.checkout('feature'),
+        throwsStateError,
+      );
+      expect(
+        (await repository.readReference('HEAD'))!.targetReferenceName,
+        'refs/heads/main',
+      );
+      expect(await readme.readAsString(), 'dirty\n');
+    });
+
+    test('rejects checkout when untracked paths would be overwritten',
+        () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      final notes = File(p.join(fixture.workTree.path, 'notes.txt'));
+      await readme.writeAsString('hello\n');
+      await repository.add(['README.md']);
+      final baseCommitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+      await repository.branch('feature');
+
+      await notes.writeAsString('tracked on feature\n');
+      final featureIndex = await repository.add(['notes.txt']);
+      await repository.commitIndex(
+        featureIndex,
+        author: _signature(1700000100),
+        message: 'Add notes on feature\n',
+        referenceName: 'refs/heads/feature',
+        parents: [baseCommitId],
+      );
+
+      await notes.delete();
+      await repository.add(['notes.txt']);
+      await notes.writeAsString('untracked local file\n');
+
+      expect(
+        repository.checkout('feature'),
+        throwsStateError,
+      );
+      expect(
+        (await repository.readReference('HEAD'))!.targetReferenceName,
+        'refs/heads/main',
+      );
+      expect(await notes.readAsString(), 'untracked local file\n');
+    });
+
     test('writes and reads a symbolic reference', () async {
       final fixture = await _createWorkTreeRepository();
       addTearDown(() => fixture.workTree.delete(recursive: true));
@@ -1454,7 +2269,17 @@ Future<void> _createRepositoryLayout(String gitDirectoryPath) async {
   final gitDirectory = Directory(gitDirectoryPath);
   await Directory(p.join(gitDirectory.path, 'objects')).create(recursive: true);
   await Directory(p.join(gitDirectory.path, 'refs')).create(recursive: true);
+  await Directory(p.join(gitDirectory.path, 'info')).create(recursive: true);
   await File(p.join(gitDirectory.path, 'HEAD')).writeAsString(
     'ref: refs/heads/main\n',
+  );
+}
+
+GitCommitSignature _signature(int timestampSeconds) {
+  return GitCommitSignature(
+    name: 'Alice Example',
+    email: 'alice@example.com',
+    timestampSeconds: timestampSeconds,
+    timezoneOffset: '+0900',
   );
 }

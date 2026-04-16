@@ -1,13 +1,21 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import 'git_apply.dart';
+import 'git_branch.dart';
 import 'git_hash_algorithm.dart';
 import 'git_commit.dart';
 import 'git_commit_codec.dart';
+import 'git_checkout.dart';
+import 'git_diff.dart';
+import 'git_diff_codec.dart';
 import 'git_index.dart';
 import 'git_index_codec.dart';
+import 'git_ignore.dart';
 import 'git_ls_files.dart';
+import 'git_log.dart';
 import 'git_loose_object_codec.dart';
 import 'git_object.dart';
 import 'git_object_id.dart';
@@ -668,6 +676,521 @@ final class GitRepository {
     );
   }
 
+  Future<List<GitDiffEntry>> diff({
+    String referenceName = 'HEAD',
+    bool staged = false,
+    bool includeUntracked = false,
+    GitIndex? index,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitTreeCodec? treeCodec,
+  }) async {
+    final effectiveIndex = index ?? await readIndex() ?? const GitIndex();
+    if (effectiveIndex.entries.any((entry) => entry.stage != 0)) {
+      throw StateError(
+          'Diff does not yet support indexes with unmerged entries.');
+    }
+
+    if (staged) {
+      final referenceEntries = await _readReferenceTreeEntries(
+        referenceName,
+        commitCodec: commitCodec,
+        treeCodec: treeCodec,
+      );
+      final indexEntries = {
+        for (final entry in effectiveIndex.entries) entry.path: entry,
+      };
+      final paths = <String>{
+        ...referenceEntries.keys,
+        ...indexEntries.keys,
+      }.toList()
+        ..sort();
+
+      final diffEntries = <GitDiffEntry>[];
+      for (final path in paths) {
+        final referenceEntry = referenceEntries[path];
+        final indexEntry = indexEntries[path];
+        final changeType = _toDiffChangeType(
+          _compareIndexStatus(referenceEntry, indexEntry),
+        );
+        if (changeType == null) {
+          continue;
+        }
+
+        final oldBytes = referenceEntry == null
+            ? null
+            : await _readBlobObjectBytes(referenceEntry.objectId);
+        final newBytes = indexEntry == null
+            ? null
+            : await _readBlobObjectBytes(indexEntry.objectId);
+
+        diffEntries.add(
+          _buildDiffEntry(
+            path: path,
+            changeType: changeType,
+            oldMode: referenceEntry?.mode,
+            newMode: indexEntry?.treeMode,
+            oldObjectId: referenceEntry?.objectId,
+            newObjectId: indexEntry?.objectId,
+            oldBytes: oldBytes,
+            newBytes: newBytes,
+          ),
+        );
+      }
+
+      return diffEntries;
+    }
+
+    if (bare) {
+      throw StateError('Bare repositories do not have a working tree.');
+    }
+
+    final workTreeEntries = await _readWorkTreeEntries(
+      effectiveIndex: effectiveIndex,
+    );
+    final paths = <String>{
+      ...effectiveIndex.entries.map((entry) => entry.path),
+      if (includeUntracked) ...workTreeEntries.keys,
+    }.toList()
+      ..sort();
+
+    final diffEntries = <GitDiffEntry>[];
+    for (final path in paths) {
+      final indexEntry = effectiveIndex.entryForPath(path);
+      final workTreeEntry = workTreeEntries[path];
+      final changeType = _toDiffChangeType(
+        _compareWorkTreeStatus(indexEntry, workTreeEntry),
+      );
+      if (changeType == null) {
+        continue;
+      }
+
+      final oldBytes = indexEntry == null
+          ? null
+          : await _readBlobObjectBytes(indexEntry.objectId);
+      final newBytes =
+          workTreeEntry == null ? null : await _readWorkTreeFileBytes(path);
+
+      diffEntries.add(
+        _buildDiffEntry(
+          path: path,
+          changeType: changeType,
+          oldMode: indexEntry?.treeMode,
+          newMode: workTreeEntry?.mode,
+          oldObjectId: indexEntry?.objectId,
+          newObjectId: workTreeEntry?.objectId,
+          oldBytes: oldBytes,
+          newBytes: newBytes,
+        ),
+      );
+    }
+
+    return diffEntries;
+  }
+
+  Future<GitBranch> branch(
+    String branchName, {
+    String startPoint = 'HEAD',
+    bool force = false,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+  }) async {
+    final referenceName = _normalizeBranchReferenceName(branchName);
+    final objectId = await revParse(
+      startPoint,
+      commitCodec: commitCodec,
+    );
+    if (objectId == null) {
+      throw StateError('Could not resolve branch start point: $startPoint.');
+    }
+
+    final existing = await readReference(referenceName);
+    if (existing != null && !force) {
+      throw StateError(
+          'Branch already exists: ${_branchShortName(referenceName)}.');
+    }
+
+    final reference = GitReference.direct(referenceName, objectId);
+    await writeReference(reference);
+    final headReference = await readReference('HEAD');
+    return GitBranch(
+      name: _branchShortName(referenceName),
+      referenceName: referenceName,
+      objectId: objectId,
+      current: headReference?.targetReferenceName == referenceName,
+    );
+  }
+
+  Future<List<GitBranch>> branches() async {
+    final branchesDirectory =
+        Directory(p.join(referenceDirectoryPath, 'heads'));
+    if (!await branchesDirectory.exists()) {
+      return const <GitBranch>[];
+    }
+
+    final headReference = await readReference('HEAD');
+    final currentReferenceName = headReference?.targetReferenceName;
+    final branches = <GitBranch>[];
+
+    await for (final entity
+        in branchesDirectory.list(recursive: true, followLinks: false)) {
+      if (entity is! File) {
+        continue;
+      }
+
+      final relativeName = p.posix.joinAll(
+        p.split(
+          p.relative(
+            entity.path,
+            from: branchesDirectory.path,
+          ),
+        ),
+      );
+      final referenceName = 'refs/heads/$relativeName';
+      final objectId = await resolveReferenceObjectId(referenceName);
+      if (objectId == null) {
+        continue;
+      }
+      branches.add(
+        GitBranch(
+          name: relativeName,
+          referenceName: referenceName,
+          objectId: objectId,
+          current: currentReferenceName == referenceName,
+        ),
+      );
+    }
+
+    branches.sort((left, right) => left.name.compareTo(right.name));
+    return branches;
+  }
+
+  Future<GitCheckoutResult> checkout(
+    String target, {
+    bool create = false,
+    String startPoint = 'HEAD',
+    bool force = false,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitTreeCodec? treeCodec,
+  }) async {
+    if (bare) {
+      throw StateError('Bare repositories do not have a working tree.');
+    }
+
+    final currentIndex = await readIndex() ?? const GitIndex();
+    final targetReferenceName = create
+        ? _normalizeBranchReferenceName(target)
+        : await _resolveCheckoutBranchReferenceName(target);
+    if (create) {
+      await branch(
+        targetReferenceName!,
+        startPoint: startPoint,
+        force: force,
+        commitCodec: commitCodec,
+      );
+    }
+
+    final targetObjectId = targetReferenceName == null
+        ? await revParse(
+            target,
+            commitCodec: commitCodec,
+          )
+        : await resolveReferenceObjectId(targetReferenceName);
+    if (targetObjectId == null) {
+      throw StateError('Could not resolve checkout target: $target.');
+    }
+
+    final targetTreeEntries = await _readCommitTreeEntries(
+      targetObjectId,
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+
+    if (!force) {
+      await _ensureCheckoutSafe(
+        targetPaths: targetTreeEntries.keys.toSet(),
+        currentIndex: currentIndex,
+        commitCodec: commitCodec,
+        treeCodec: treeCodec,
+      );
+    }
+
+    await _writeCheckoutTreeEntries(
+      targetTreeEntries,
+      currentIndex: currentIndex,
+    );
+    await _writeIndexForTreeEntries(
+      targetTreeEntries,
+      algorithm: targetObjectId.algorithm,
+      currentIndex: currentIndex,
+    );
+
+    if (targetReferenceName != null) {
+      await writeReference(GitReference.symbolic('HEAD', targetReferenceName));
+    } else {
+      await writeReference(GitReference.direct('HEAD', targetObjectId));
+    }
+
+    return GitCheckoutResult(
+      objectId: targetObjectId,
+      referenceName: targetReferenceName,
+      detached: targetReferenceName == null,
+    );
+  }
+
+  Future<GitApplyResult> apply(
+    Iterable<GitDiffEntry> entries, {
+    bool check = false,
+    bool threeWay = false,
+  }) async {
+    if (bare) {
+      throw StateError('Bare repositories do not have a working tree.');
+    }
+
+    final orderedEntries = entries.toList()
+      ..sort((left, right) => left.path.compareTo(right.path));
+    if (orderedEntries.isEmpty) {
+      return GitApplyResult(
+        files: const [],
+        check: check,
+      );
+    }
+
+    final fileResults = <GitApplyFileResult>[];
+    final writePlans = <_GitApplyWritePlan>[];
+    for (final entry in orderedEntries) {
+      final plan = await _planApplyEntry(
+        entry,
+        threeWay: threeWay,
+      );
+      fileResults.add(plan.result);
+      if (plan.writePlan case final writePlan?) {
+        writePlans.add(writePlan);
+      }
+    }
+
+    final result = GitApplyResult(
+      files: fileResults,
+      check: check,
+    );
+    if (!result.success || check) {
+      return result;
+    }
+
+    for (final writePlan in writePlans) {
+      await _executeApplyWritePlan(writePlan);
+    }
+
+    return result;
+  }
+
+  Future<GitApplyResult> applyPatch(
+    String patchText, {
+    bool check = false,
+    bool threeWay = false,
+    GitDiffCodec codec = const GitDiffCodec(),
+  }) {
+    return apply(
+      codec.decode(patchText),
+      check: check,
+      threeWay: threeWay,
+    );
+  }
+
+  Future<List<GitIgnoreMatch>> checkIgnore(
+    Iterable<String> relativePaths,
+  ) async {
+    if (bare) {
+      throw StateError('Bare repositories do not have a working tree.');
+    }
+
+    final normalizedInputs = <({String rawPath, String normalizedPath})>[
+      for (final relativePath in relativePaths)
+        (
+          rawPath: relativePath,
+          normalizedPath: _normalizeRelativeWorkTreePath(relativePath),
+        ),
+    ];
+    if (normalizedInputs.isEmpty) {
+      return const <GitIgnoreMatch>[];
+    }
+
+    final inputDirectories = <String, bool>{};
+    for (final input in normalizedInputs) {
+      inputDirectories[input.normalizedPath] = await _pathIsDirectoryForIgnore(
+        input.rawPath,
+        input.normalizedPath,
+      );
+    }
+
+    final sourceDirectories = <String>{
+      '',
+      for (final input in normalizedInputs)
+        ..._ignoreSourceDirectoriesForPath(input.normalizedPath),
+    }.toList()
+      ..sort(_comparePathDepthThenLexicographically);
+    final ignoreRules = await _loadIgnoreRules(sourceDirectories);
+
+    final matches = <GitIgnoreMatch>[];
+    for (final input in normalizedInputs) {
+      final match = _matchIgnoredPath(
+        input.normalizedPath,
+        isDirectory: inputDirectories[input.normalizedPath] ?? false,
+        rules: ignoreRules,
+      );
+      if (match != null) {
+        matches.add(match);
+      }
+    }
+
+    return matches;
+  }
+
+  Future<List<GitLogEntry>> log(
+    String revision, {
+    int? maxCount,
+    bool firstParent = false,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+  }) async {
+    if (maxCount != null && maxCount < 0) {
+      throw ArgumentError.value(
+        maxCount,
+        'maxCount',
+        'Log maxCount must be greater than or equal to zero.',
+      );
+    }
+
+    final commitId = await revParse(
+      revision,
+      commitCodec: commitCodec,
+    );
+    if (commitId == null || maxCount == 0) {
+      return const <GitLogEntry>[];
+    }
+
+    final entries = <GitLogEntry>[];
+    final visited = <GitObjectId>{};
+    final queue = <GitObjectId>[commitId];
+    final commitCache = <GitObjectId, GitCommit>{};
+    var cursor = 0;
+
+    while (cursor < queue.length) {
+      final currentCommitId = queue[cursor];
+      cursor++;
+      if (!visited.add(currentCommitId)) {
+        continue;
+      }
+
+      final commit = await _readCommitCached(
+        currentCommitId,
+        codec: commitCodec,
+        cache: commitCache,
+      );
+      entries.add(
+        GitLogEntry(
+          objectId: currentCommitId,
+          commit: commit,
+        ),
+      );
+      if (maxCount != null && entries.length >= maxCount) {
+        break;
+      }
+
+      final parents = firstParent && commit.parents.isNotEmpty
+          ? [commit.parents.first]
+          : commit.parents;
+      queue.addAll(parents);
+    }
+
+    return entries;
+  }
+
+  Future<GitObjectId?> mergeBase(
+    String leftRevision,
+    String rightRevision, {
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+  }) async {
+    final leftCommitId = await revParse(
+      leftRevision,
+      commitCodec: commitCodec,
+    );
+    final rightCommitId = await revParse(
+      rightRevision,
+      commitCodec: commitCodec,
+    );
+    if (leftCommitId == null || rightCommitId == null) {
+      return null;
+    }
+
+    final commitCache = <GitObjectId, GitCommit>{};
+    final leftDepths = await _collectAncestorDepths(
+      leftCommitId,
+      codec: commitCodec,
+      cache: commitCache,
+    );
+    final rightDepths = await _collectAncestorDepths(
+      rightCommitId,
+      codec: commitCodec,
+      cache: commitCache,
+    );
+
+    final commonAncestors =
+        leftDepths.keys.where(rightDepths.containsKey).toList(growable: false);
+    if (commonAncestors.isEmpty) {
+      return null;
+    }
+
+    final bestCommonAncestors = <GitObjectId>[];
+    for (final candidate in commonAncestors) {
+      var isBestCommonAncestor = true;
+      for (final other in commonAncestors) {
+        if (candidate == other) {
+          continue;
+        }
+        if (await _isCommitAncestorOf(
+          candidate,
+          other,
+          codec: commitCodec,
+          cache: commitCache,
+        )) {
+          isBestCommonAncestor = false;
+          break;
+        }
+      }
+      if (isBestCommonAncestor) {
+        bestCommonAncestors.add(candidate);
+      }
+    }
+
+    final candidates =
+        bestCommonAncestors.isEmpty ? commonAncestors : bestCommonAncestors;
+    GitObjectId? bestCandidate;
+    var bestDistance = 0;
+    var bestTimestamp = 0;
+
+    for (final candidate in candidates) {
+      final combinedDistance = leftDepths[candidate]! + rightDepths[candidate]!;
+      final commit = await _readCommitCached(
+        candidate,
+        codec: commitCodec,
+        cache: commitCache,
+      );
+      final committerTimestamp = commit.committer.timestampSeconds;
+
+      if (bestCandidate == null ||
+          combinedDistance < bestDistance ||
+          (combinedDistance == bestDistance &&
+              committerTimestamp > bestTimestamp) ||
+          (combinedDistance == bestDistance &&
+              committerTimestamp == bestTimestamp &&
+              candidate.hex.compareTo(bestCandidate.hex) < 0)) {
+        bestCandidate = candidate;
+        bestDistance = combinedDistance;
+        bestTimestamp = committerTimestamp;
+      }
+    }
+
+    return bestCandidate;
+  }
+
   String resolveReferencePath(String referenceName) {
     final normalized = referenceName.trim();
     if (normalized.isEmpty) {
@@ -919,6 +1442,24 @@ final class GitRepository {
     return GitFileStatus.modified;
   }
 
+  static GitDiffChangeType? _toDiffChangeType(GitFileStatus status) {
+    return switch (status) {
+      GitFileStatus.added || GitFileStatus.untracked => GitDiffChangeType.added,
+      GitFileStatus.modified => GitDiffChangeType.modified,
+      GitFileStatus.deleted => GitDiffChangeType.deleted,
+      GitFileStatus.unchanged => null,
+    };
+  }
+
+  static int _comparePathDepthThenLexicographically(String left, String right) {
+    final leftDepth = left.isEmpty ? 0 : p.posix.split(left).length;
+    final rightDepth = right.isEmpty ? 0 : p.posix.split(right).length;
+    if (leftDepth != rightDepth) {
+      return leftDepth - rightDepth;
+    }
+    return left.compareTo(right);
+  }
+
   static bool _pathEqualsOrWithin(String path, String prefix) {
     return prefix == '.' || path == prefix || path.startsWith('$prefix/');
   }
@@ -948,6 +1489,778 @@ final class GitRepository {
     return codec.decode(commitObject.bytes);
   }
 
+  Future<_GitApplyPlan> _planApplyEntry(
+    GitDiffEntry entry, {
+    required bool threeWay,
+  }) async {
+    if (entry.binary) {
+      return _GitApplyPlan(
+        result: GitApplyFileResult(
+          path: entry.path,
+          status: GitApplyStatus.unsupported,
+          message: 'Binary patch application is not yet supported.',
+        ),
+      );
+    }
+
+    if (!_isSupportedApplyMode(entry.oldMode) ||
+        !_isSupportedApplyMode(entry.newMode)) {
+      return _GitApplyPlan(
+        result: GitApplyFileResult(
+          path: entry.path,
+          status: GitApplyStatus.unsupported,
+          message:
+              'Patch modes other than regular files and symlinks are not yet supported.',
+        ),
+      );
+    }
+
+    final absolutePath = resolveWorkTreePath(entry.path);
+    final entityType = await FileSystemEntity.type(
+      absolutePath,
+      followLinks: false,
+    );
+    if (entityType == FileSystemEntityType.directory) {
+      return _GitApplyPlan(
+        result: GitApplyFileResult(
+          path: entry.path,
+          status: GitApplyStatus.unsupported,
+          message: 'Patch application does not target directories.',
+        ),
+      );
+    }
+
+    final exists = entityType != FileSystemEntityType.notFound;
+    if (entry.changeType == GitDiffChangeType.added && exists) {
+      return _GitApplyPlan(
+        result: GitApplyFileResult(
+          path: entry.path,
+          status: GitApplyStatus.conflict,
+          message:
+              'Expected the target path to be absent before applying the patch.',
+        ),
+      );
+    }
+    if (entry.changeType != GitDiffChangeType.added && !exists) {
+      return _GitApplyPlan(
+        result: GitApplyFileResult(
+          path: entry.path,
+          status: GitApplyStatus.conflict,
+          message:
+              'Expected the target path to exist before applying the patch.',
+        ),
+      );
+    }
+
+    final currentBytes =
+        exists ? await _readWorkTreeFileBytes(entry.path) : null;
+    final currentText =
+        currentBytes == null ? '' : _decodeApplyText(currentBytes);
+    if (currentText == null) {
+      return _GitApplyPlan(
+        result: GitApplyFileResult(
+          path: entry.path,
+          status: GitApplyStatus.unsupported,
+          message:
+              'Patch application currently supports UTF-8 text files and symlink targets only.',
+        ),
+      );
+    }
+
+    final patchedText = _applyDiffHunksToText(
+      currentText,
+      entry.hunks,
+    );
+    if (patchedText != null) {
+      return _GitApplyPlan(
+        result: GitApplyFileResult(
+          path: entry.path,
+          status: GitApplyStatus.applied,
+          mergedText: patchedText,
+        ),
+        writePlan: _GitApplyWritePlan(
+          path: entry.path,
+          mode: entry.newMode,
+          delete: entry.changeType == GitDiffChangeType.deleted,
+          text: patchedText,
+        ),
+      );
+    }
+
+    if (threeWay) {
+      final threeWayPlan = await _planThreeWayApplyEntry(
+        entry,
+        currentText: currentText,
+      );
+      if (threeWayPlan != null) {
+        return threeWayPlan;
+      }
+    }
+
+    return _GitApplyPlan(
+      result: GitApplyFileResult(
+        path: entry.path,
+        status: GitApplyStatus.conflict,
+        message:
+            'Current file contents did not match the expected patch context.',
+      ),
+    );
+  }
+
+  Future<_GitApplyPlan?> _planThreeWayApplyEntry(
+    GitDiffEntry entry, {
+    required String currentText,
+  }) async {
+    if (entry.changeType != GitDiffChangeType.modified ||
+        entry.oldObjectId == null) {
+      return null;
+    }
+
+    final baseBytes = await _readBlobObjectBytes(entry.oldObjectId!);
+    final baseText = _decodeApplyText(baseBytes);
+    if (baseText == null) {
+      return _GitApplyPlan(
+        result: GitApplyFileResult(
+          path: entry.path,
+          status: GitApplyStatus.unsupported,
+          message:
+              '3-way patch application currently supports UTF-8 text files only.',
+        ),
+      );
+    }
+
+    final incomingText = _applyDiffHunksToText(
+      baseText,
+      entry.hunks,
+    );
+    if (incomingText == null) {
+      return _GitApplyPlan(
+        result: GitApplyFileResult(
+          path: entry.path,
+          status: GitApplyStatus.conflict,
+          message: 'Patch hunks did not apply cleanly to their recorded base.',
+        ),
+      );
+    }
+
+    final mergeResult = _threeWayMergeTexts(
+      baseText: baseText,
+      currentText: currentText,
+      incomingText: incomingText,
+    );
+    if (mergeResult.conflicts.isNotEmpty) {
+      return _GitApplyPlan(
+        result: GitApplyFileResult(
+          path: entry.path,
+          status: GitApplyStatus.conflict,
+          message:
+              '3-way merge detected overlapping changes in the current file.',
+          conflicts: mergeResult.conflicts,
+        ),
+      );
+    }
+
+    return _GitApplyPlan(
+      result: GitApplyFileResult(
+        path: entry.path,
+        status: GitApplyStatus.applied,
+        mergedText: mergeResult.mergedText,
+      ),
+      writePlan: _GitApplyWritePlan(
+        path: entry.path,
+        mode: entry.newMode,
+        delete: false,
+        text: mergeResult.mergedText,
+      ),
+    );
+  }
+
+  static bool _isSupportedApplyMode(String? mode) {
+    return switch (mode) {
+      null || '100644' || '100755' || '120000' => true,
+      _ => false,
+    };
+  }
+
+  static String? _decodeApplyText(List<int> bytes) {
+    if (bytes.contains(0)) {
+      return null;
+    }
+    try {
+      return utf8.decode(bytes);
+    } on FormatException {
+      return null;
+    }
+  }
+
+  static String? _applyDiffHunksToText(
+    String currentText,
+    List<GitDiffHunk> hunks,
+  ) {
+    if (hunks.isEmpty) {
+      return currentText;
+    }
+
+    final currentLines = _splitDiffLines(currentText);
+    final resultLines = <String>[];
+    var currentIndex = 0;
+
+    for (final hunk in hunks.toList()..sort(_compareDiffHunks)) {
+      final expectedStart = hunk.oldStart == 0 ? 0 : hunk.oldStart - 1;
+      if (expectedStart < currentIndex || expectedStart > currentLines.length) {
+        return null;
+      }
+
+      resultLines.addAll(currentLines.sublist(currentIndex, expectedStart));
+      currentIndex = expectedStart;
+
+      for (final line in hunk.lines) {
+        switch (line.type) {
+          case GitDiffLineType.context:
+            if (currentIndex >= currentLines.length ||
+                currentLines[currentIndex] != line.text) {
+              return null;
+            }
+            resultLines.add(currentLines[currentIndex]);
+            currentIndex++;
+          case GitDiffLineType.deletion:
+            if (currentIndex >= currentLines.length ||
+                currentLines[currentIndex] != line.text) {
+              return null;
+            }
+            currentIndex++;
+          case GitDiffLineType.addition:
+            resultLines.add(line.text);
+        }
+      }
+    }
+
+    resultLines.addAll(currentLines.sublist(currentIndex));
+    return resultLines.join();
+  }
+
+  static _GitThreeWayMergeResult _threeWayMergeTexts({
+    required String baseText,
+    required String currentText,
+    required String incomingText,
+  }) {
+    final baseLines = _splitDiffLines(baseText);
+    final currentChanges = _extractTextChanges(
+      baseText,
+      currentText,
+    );
+    final incomingChanges = _extractTextChanges(
+      baseText,
+      incomingText,
+    );
+
+    final conflicts = <GitApplyConflict>[];
+    for (final currentChange in currentChanges) {
+      for (final incomingChange in incomingChanges) {
+        if (_textChangesEquivalent(currentChange, incomingChange)) {
+          continue;
+        }
+        if (!_textChangesConflict(currentChange, incomingChange)) {
+          continue;
+        }
+
+        final start = currentChange.baseStart < incomingChange.baseStart
+            ? currentChange.baseStart
+            : incomingChange.baseStart;
+        final end = currentChange.baseEnd > incomingChange.baseEnd
+            ? currentChange.baseEnd
+            : incomingChange.baseEnd;
+        conflicts.add(
+          GitApplyConflict(
+            startLine: start + 1,
+            lineCount: end - start,
+            baseText: baseLines.sublist(start, end).join(),
+            currentText: _renderChangeAgainstBaseSegment(
+              baseLines,
+              currentChange,
+              start,
+              end,
+            ),
+            incomingText: _renderChangeAgainstBaseSegment(
+              baseLines,
+              incomingChange,
+              start,
+              end,
+            ),
+          ),
+        );
+      }
+    }
+    if (conflicts.isNotEmpty) {
+      return _GitThreeWayMergeResult(
+        mergedText: currentText,
+        conflicts: conflicts,
+      );
+    }
+
+    final mergedChanges = <_GitTextChange>[
+      ...currentChanges,
+      for (final incomingChange in incomingChanges)
+        if (!currentChanges.any(
+          (currentChange) => _textChangesEquivalent(
+            currentChange,
+            incomingChange,
+          ),
+        ))
+          incomingChange,
+    ]..sort(_compareTextChanges);
+
+    final mergedLines = <String>[];
+    var baseCursor = 0;
+    for (final change in mergedChanges) {
+      mergedLines.addAll(baseLines.sublist(baseCursor, change.baseStart));
+      mergedLines.addAll(change.replacement);
+      baseCursor = change.baseEnd;
+    }
+    mergedLines.addAll(baseLines.sublist(baseCursor));
+    return _GitThreeWayMergeResult(
+      mergedText: mergedLines.join(),
+      conflicts: const [],
+    );
+  }
+
+  static List<_GitTextChange> _extractTextChanges(
+    String baseText,
+    String updatedText,
+  ) {
+    final operations = _buildDiffOperations(
+      _splitDiffLines(baseText),
+      _splitDiffLines(updatedText),
+    );
+
+    final changes = <_GitTextChange>[];
+    var baseCursor = 0;
+    int? changeStart;
+    var replacement = <String>[];
+
+    void flushChange() {
+      if (changeStart == null) {
+        return;
+      }
+      changes.add(
+        _GitTextChange(
+          baseStart: changeStart!,
+          baseEnd: baseCursor,
+          replacement: List<String>.unmodifiable(replacement),
+        ),
+      );
+      changeStart = null;
+      replacement = <String>[];
+    }
+
+    for (final operation in operations) {
+      switch (operation.type) {
+        case GitDiffLineType.context:
+          flushChange();
+          baseCursor++;
+        case GitDiffLineType.deletion:
+          changeStart ??= baseCursor;
+          baseCursor++;
+        case GitDiffLineType.addition:
+          changeStart ??= baseCursor;
+          replacement.add(operation.text);
+      }
+    }
+    flushChange();
+    return changes;
+  }
+
+  static bool _textChangesEquivalent(
+    _GitTextChange left,
+    _GitTextChange right,
+  ) {
+    if (left.baseStart != right.baseStart || left.baseEnd != right.baseEnd) {
+      return false;
+    }
+    if (left.replacement.length != right.replacement.length) {
+      return false;
+    }
+    for (var index = 0; index < left.replacement.length; index++) {
+      if (left.replacement[index] != right.replacement[index]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool _textChangesConflict(
+    _GitTextChange left,
+    _GitTextChange right,
+  ) {
+    final leftInsertion = left.baseStart == left.baseEnd;
+    final rightInsertion = right.baseStart == right.baseEnd;
+    if (leftInsertion && rightInsertion) {
+      return left.baseStart == right.baseStart;
+    }
+    if (leftInsertion) {
+      return left.baseStart == right.baseStart ||
+          (left.baseStart > right.baseStart && left.baseStart < right.baseEnd);
+    }
+    if (rightInsertion) {
+      return right.baseStart == left.baseStart ||
+          (right.baseStart > left.baseStart && right.baseStart < left.baseEnd);
+    }
+    return left.baseStart < right.baseEnd && right.baseStart < left.baseEnd;
+  }
+
+  static String _renderChangeAgainstBaseSegment(
+    List<String> baseLines,
+    _GitTextChange change,
+    int start,
+    int end,
+  ) {
+    return [
+      ...baseLines.sublist(start, change.baseStart),
+      ...change.replacement,
+      ...baseLines.sublist(change.baseEnd, end),
+    ].join();
+  }
+
+  static int _compareTextChanges(_GitTextChange left, _GitTextChange right) {
+    final startComparison = left.baseStart - right.baseStart;
+    if (startComparison != 0) {
+      return startComparison;
+    }
+    return left.baseEnd - right.baseEnd;
+  }
+
+  static int _compareDiffHunks(GitDiffHunk left, GitDiffHunk right) {
+    final oldStartComparison = left.oldStart - right.oldStart;
+    if (oldStartComparison != 0) {
+      return oldStartComparison;
+    }
+    return left.newStart - right.newStart;
+  }
+
+  Future<void> _executeApplyWritePlan(_GitApplyWritePlan writePlan) async {
+    final absolutePath = resolveWorkTreePath(writePlan.path);
+    final entityType = await FileSystemEntity.type(
+      absolutePath,
+      followLinks: false,
+    );
+
+    if (writePlan.delete) {
+      if (entityType == FileSystemEntityType.file) {
+        await File(absolutePath).delete();
+      } else if (entityType == FileSystemEntityType.link) {
+        await Link(absolutePath).delete();
+      }
+      return;
+    }
+
+    if (entityType == FileSystemEntityType.file ||
+        entityType == FileSystemEntityType.link) {
+      if (entityType == FileSystemEntityType.file) {
+        await File(absolutePath).delete();
+      } else {
+        await Link(absolutePath).delete();
+      }
+    }
+
+    final parentDirectory = Directory(p.dirname(absolutePath));
+    await parentDirectory.create(recursive: true);
+
+    if (writePlan.mode == '120000') {
+      await Link(absolutePath).create(writePlan.text);
+      return;
+    }
+
+    await File(absolutePath).writeAsString(
+      writePlan.text,
+      flush: true,
+    );
+  }
+
+  Future<bool> _pathIsDirectoryForIgnore(
+    String rawPath,
+    String normalizedPath,
+  ) async {
+    final trimmedPath = rawPath.trimRight();
+    if (trimmedPath.endsWith('/') || trimmedPath.endsWith(r'\')) {
+      return true;
+    }
+
+    final entityType = await FileSystemEntity.type(
+      resolveWorkTreePath(normalizedPath),
+      followLinks: false,
+    );
+    return entityType == FileSystemEntityType.directory;
+  }
+
+  static List<String> _ignoreSourceDirectoriesForPath(String normalizedPath) {
+    final segments = p.posix.split(normalizedPath);
+    if (segments.length < 2) {
+      return const <String>[];
+    }
+
+    final directories = <String>[];
+    for (var index = 1; index < segments.length; index++) {
+      directories.add(p.posix.joinAll(segments.take(index)));
+    }
+    return directories;
+  }
+
+  Future<List<_GitIgnoreRule>> _loadIgnoreRules(
+    List<String> sourceDirectories,
+  ) async {
+    final rules = <_GitIgnoreRule>[];
+    final infoExcludeFile = File(p.join(gitDirectoryPath, 'info', 'exclude'));
+    if (await infoExcludeFile.exists()) {
+      rules.addAll(
+        _parseIgnoreRules(
+          await infoExcludeFile.readAsString(),
+          source: '.git/info/exclude',
+          sourceDirectory: '',
+        ),
+      );
+    }
+
+    for (final sourceDirectory in sourceDirectories) {
+      final ignorePath = sourceDirectory.isEmpty
+          ? p.join(path, '.gitignore')
+          : resolveWorkTreePath(p.posix.join(sourceDirectory, '.gitignore'));
+      final ignoreFile = File(ignorePath);
+      if (!await ignoreFile.exists()) {
+        continue;
+      }
+
+      rules.addAll(
+        _parseIgnoreRules(
+          await ignoreFile.readAsString(),
+          source: sourceDirectory.isEmpty
+              ? '.gitignore'
+              : p.posix.join(sourceDirectory, '.gitignore'),
+          sourceDirectory: sourceDirectory,
+        ),
+      );
+    }
+
+    return rules;
+  }
+
+  static List<_GitIgnoreRule> _parseIgnoreRules(
+    String contents, {
+    required String source,
+    required String sourceDirectory,
+  }) {
+    final rules = <_GitIgnoreRule>[];
+    final lines = const LineSplitter().convert(contents);
+    for (var index = 0; index < lines.length; index++) {
+      final parsedRule = _parseIgnoreRuleLine(
+        lines[index],
+        source: source,
+        sourceDirectory: sourceDirectory,
+        lineNumber: index + 1,
+      );
+      if (parsedRule != null) {
+        rules.add(parsedRule);
+      }
+    }
+    return rules;
+  }
+
+  static _GitIgnoreRule? _parseIgnoreRuleLine(
+    String line, {
+    required String source,
+    required String sourceDirectory,
+    required int lineNumber,
+  }) {
+    if (line.isEmpty) {
+      return null;
+    }
+
+    var patternText = line;
+    if (patternText.startsWith(r'\#') || patternText.startsWith(r'\!')) {
+      patternText = patternText.substring(1);
+    } else if (patternText.startsWith('#')) {
+      return null;
+    }
+
+    var negated = false;
+    if (patternText.startsWith('!')) {
+      negated = true;
+      patternText = patternText.substring(1);
+    }
+    if (patternText.isEmpty) {
+      return null;
+    }
+
+    var directoryOnly = false;
+    if (patternText.endsWith('/')) {
+      directoryOnly = true;
+      patternText = patternText.substring(0, patternText.length - 1);
+    }
+    if (patternText.isEmpty) {
+      return null;
+    }
+
+    final anchored = patternText.startsWith('/');
+    if (anchored) {
+      patternText = patternText.substring(1);
+    }
+    if (patternText.isEmpty) {
+      return null;
+    }
+
+    final basenameOnly = !patternText.contains('/');
+    return _GitIgnoreRule(
+      pattern: line.startsWith('!') ? line.substring(1) : line,
+      source: source,
+      sourceDirectory: sourceDirectory,
+      lineNumber: lineNumber,
+      negated: negated,
+      directoryOnly: directoryOnly,
+      basenameOnly: basenameOnly,
+      matcher: _compileIgnorePattern(
+        patternText,
+        basenameOnly: basenameOnly,
+      ),
+    );
+  }
+
+  static Pattern _compileIgnorePattern(
+    String pattern, {
+    required bool basenameOnly,
+  }) {
+    final buffer = StringBuffer('^');
+    for (var index = 0; index < pattern.length; index++) {
+      final character = pattern[index];
+      if (character == r'\') {
+        if (index + 1 < pattern.length) {
+          buffer.write(RegExp.escape(pattern[index + 1]));
+          index++;
+        } else {
+          buffer.write(r'\\');
+        }
+        continue;
+      }
+      if (character == '*') {
+        final nextIsWildcard =
+            index + 1 < pattern.length && pattern[index + 1] == '*';
+        if (nextIsWildcard) {
+          buffer.write('.*');
+          index++;
+        } else {
+          buffer.write(basenameOnly ? '.*' : '[^/]*');
+        }
+        continue;
+      }
+      if (character == '?') {
+        buffer.write('.');
+        continue;
+      }
+      buffer.write(RegExp.escape(character));
+    }
+    buffer.write(r'$');
+    return RegExp(buffer.toString());
+  }
+
+  static GitIgnoreMatch? _matchIgnoredPath(
+    String path, {
+    required bool isDirectory,
+    required List<_GitIgnoreRule> rules,
+  }) {
+    GitIgnoreMatch? deepestIgnoredMatch;
+    for (final subject
+        in _buildIgnoreSubjects(path, isDirectory: isDirectory)) {
+      var ignored = false;
+      _GitIgnoreRule? ignoredBy;
+
+      for (final rule in rules) {
+        if (!_ignoreRuleAppliesToSubject(rule, subject)) {
+          continue;
+        }
+
+        final relativePath = rule.sourceDirectory.isEmpty
+            ? subject.path
+            : p.posix.relative(subject.path, from: rule.sourceDirectory);
+        final matchTarget =
+            rule.basenameOnly ? p.posix.basename(relativePath) : relativePath;
+        if (!(rule.matcher as RegExp).hasMatch(matchTarget)) {
+          continue;
+        }
+        if (rule.directoryOnly && !subject.isDirectory) {
+          continue;
+        }
+
+        if (rule.negated) {
+          ignored = false;
+          ignoredBy = null;
+        } else {
+          ignored = true;
+          ignoredBy = rule;
+        }
+      }
+
+      if (ignored && ignoredBy != null) {
+        deepestIgnoredMatch = GitIgnoreMatch(
+          path: path,
+          pattern: ignoredBy.pattern,
+          source: ignoredBy.source,
+          lineNumber: ignoredBy.lineNumber,
+        );
+      }
+    }
+
+    return deepestIgnoredMatch;
+  }
+
+  static List<_GitIgnoreSubject> _buildIgnoreSubjects(
+    String path, {
+    required bool isDirectory,
+  }) {
+    final segments = p.posix.split(path);
+    final subjects = <_GitIgnoreSubject>[];
+    for (var index = 1; index <= segments.length; index++) {
+      subjects.add(
+        _GitIgnoreSubject(
+          path: p.posix.joinAll(segments.take(index)),
+          isDirectory: index < segments.length || isDirectory,
+        ),
+      );
+    }
+    return subjects;
+  }
+
+  static bool _ignoreRuleAppliesToSubject(
+    _GitIgnoreRule rule,
+    _GitIgnoreSubject subject,
+  ) {
+    if (rule.sourceDirectory.isEmpty) {
+      return true;
+    }
+    return _pathEqualsOrWithin(subject.path, rule.sourceDirectory) &&
+        subject.path != rule.sourceDirectory;
+  }
+
+  Future<List<int>> _readBlobObjectBytes(GitObjectId objectId) async {
+    final object = await readLooseObject(objectId);
+    if (object == null || object.type != GitObjectType.blob) {
+      throw StateError('Missing blob object for $objectId.');
+    }
+    return object.bytes;
+  }
+
+  Future<GitCommit> _readCommitCached(
+    GitObjectId commitId, {
+    required GitCommitCodec codec,
+    required Map<GitObjectId, GitCommit> cache,
+  }) async {
+    final cachedCommit = cache[commitId];
+    if (cachedCommit != null) {
+      return cachedCommit;
+    }
+
+    final commit = await _readCommit(commitId, codec: codec);
+    cache[commitId] = commit;
+    return commit;
+  }
+
   Future<GitObjectId> _readCommitTreeId(
     GitObjectId commitId, {
     required GitCommitCodec codec,
@@ -965,6 +2278,69 @@ final class GitRepository {
       return null;
     }
     return commit.parents[parentNumber - 1];
+  }
+
+  Future<Map<GitObjectId, int>> _collectAncestorDepths(
+    GitObjectId startCommitId, {
+    required GitCommitCodec codec,
+    required Map<GitObjectId, GitCommit> cache,
+  }) async {
+    final depths = <GitObjectId, int>{};
+    final queue = <({GitObjectId commitId, int depth})>[
+      (commitId: startCommitId, depth: 0),
+    ];
+    var cursor = 0;
+
+    while (cursor < queue.length) {
+      final item = queue[cursor];
+      cursor++;
+
+      final currentDepth = depths[item.commitId];
+      if (currentDepth != null && currentDepth <= item.depth) {
+        continue;
+      }
+      depths[item.commitId] = item.depth;
+
+      final commit = await _readCommitCached(
+        item.commitId,
+        codec: codec,
+        cache: cache,
+      );
+      for (final parent in commit.parents) {
+        queue.add((commitId: parent, depth: item.depth + 1));
+      }
+    }
+
+    return depths;
+  }
+
+  Future<bool> _isCommitAncestorOf(
+    GitObjectId ancestorCommitId,
+    GitObjectId descendantCommitId, {
+    required GitCommitCodec codec,
+    required Map<GitObjectId, GitCommit> cache,
+  }) async {
+    final stack = <GitObjectId>[descendantCommitId];
+    final visited = <GitObjectId>{};
+
+    while (stack.isNotEmpty) {
+      final currentCommitId = stack.removeLast();
+      if (!visited.add(currentCommitId)) {
+        continue;
+      }
+      if (currentCommitId == ancestorCommitId) {
+        return true;
+      }
+
+      final commit = await _readCommitCached(
+        currentCommitId,
+        codec: codec,
+        cache: cache,
+      );
+      stack.addAll(commit.parents);
+    }
+
+    return false;
   }
 
   Future<GitObjectId?> _resolveRevisionBase(String baseSpec) async {
@@ -985,6 +2361,249 @@ final class GitRepository {
       }
     }
     return null;
+  }
+
+  static String _normalizeBranchReferenceName(String branchName) {
+    final trimmed = branchName.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError.value(
+        branchName,
+        'branchName',
+        'Branch name must not be empty.',
+      );
+    }
+
+    final referenceName =
+        trimmed.startsWith('refs/heads/') ? trimmed : 'refs/heads/$trimmed';
+    return GitReference.symbolic('HEAD', referenceName).targetReferenceName!;
+  }
+
+  static String _branchShortName(String referenceName) {
+    return referenceName.startsWith('refs/heads/')
+        ? referenceName.substring('refs/heads/'.length)
+        : referenceName;
+  }
+
+  Future<String?> _resolveCheckoutBranchReferenceName(String target) async {
+    final referenceName = _normalizeBranchReferenceName(target);
+    final reference = await readReference(referenceName);
+    if (reference == null) {
+      return null;
+    }
+    return referenceName;
+  }
+
+  Future<Map<String, _GitTreeSnapshotEntry>> _readCommitTreeEntries(
+    GitObjectId commitId, {
+    required GitCommitCodec commitCodec,
+    GitTreeCodec? treeCodec,
+  }) async {
+    final treeId = await _readCommitTreeId(
+      commitId,
+      codec: commitCodec,
+    );
+    return _readTreeEntries(
+      treeId,
+      codec: treeCodec ?? GitTreeCodec(algorithm: treeId.algorithm),
+    );
+  }
+
+  Future<void> _ensureCheckoutSafe({
+    required Set<String> targetPaths,
+    required GitIndex currentIndex,
+    required GitCommitCodec commitCodec,
+    GitTreeCodec? treeCodec,
+  }) async {
+    final currentStatus = await status(
+      index: currentIndex,
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+    final hasTrackedChanges = currentStatus.entries.any(
+      (entry) =>
+          entry.indexStatus != GitFileStatus.unchanged ||
+          (entry.workTreeStatus != GitFileStatus.unchanged &&
+              entry.workTreeStatus != GitFileStatus.untracked),
+    );
+    if (hasTrackedChanges) {
+      throw StateError(
+        'Cannot checkout with staged or unstaged tracked changes.',
+      );
+    }
+
+    final trackedPaths = {
+      for (final entry in currentIndex.entries)
+        if (entry.stage == 0) entry.path,
+    };
+    final workTreePaths = await _listWorkTreeFilesInDirectory('.');
+    final conflictingUntrackedPaths = <String>[
+      for (final workTreePath in workTreePaths)
+        if (!trackedPaths.contains(workTreePath) &&
+            targetPaths.any(
+              (targetPath) =>
+                  _pathEqualsOrWithin(workTreePath, targetPath) ||
+                  _pathEqualsOrWithin(targetPath, workTreePath),
+            ))
+          workTreePath,
+    ]..sort();
+    if (conflictingUntrackedPaths.isNotEmpty) {
+      throw StateError(
+        'Cannot checkout because untracked paths would be overwritten: '
+        '${conflictingUntrackedPaths.first}.',
+      );
+    }
+  }
+
+  Future<void> _writeCheckoutTreeEntries(
+    Map<String, _GitTreeSnapshotEntry> targetTreeEntries, {
+    required GitIndex currentIndex,
+  }) async {
+    final currentTrackedPaths = {
+      for (final entry in currentIndex.entries)
+        if (entry.stage == 0) entry.path,
+    };
+    final targetPaths = targetTreeEntries.keys.toSet();
+
+    final pathsToDelete = currentTrackedPaths.difference(targetPaths).toList()
+      ..sort((left, right) {
+        return _comparePathDepthThenLexicographically(right, left);
+      });
+    for (final path in pathsToDelete) {
+      await _deleteWorkTreePath(path);
+    }
+
+    final pathsToWrite = targetPaths.toList()
+      ..sort(_comparePathDepthThenLexicographically);
+    for (final path in pathsToWrite) {
+      await _writeTreeSnapshotEntryToWorkTree(
+        path,
+        targetTreeEntries[path]!,
+      );
+    }
+  }
+
+  Future<void> _deleteWorkTreePath(String relativePath) async {
+    final absolutePath = resolveWorkTreePath(relativePath);
+    final entityType = await FileSystemEntity.type(
+      absolutePath,
+      followLinks: false,
+    );
+    switch (entityType) {
+      case FileSystemEntityType.file:
+        await File(absolutePath).delete();
+      case FileSystemEntityType.link:
+        await Link(absolutePath).delete();
+      case FileSystemEntityType.directory:
+        await Directory(absolutePath).delete(recursive: true);
+      case FileSystemEntityType.notFound:
+        return;
+      default:
+        throw StateError('Unsupported working tree entry at $relativePath.');
+    }
+
+    await _deleteEmptyParentDirectories(relativePath);
+  }
+
+  Future<void> _deleteEmptyParentDirectories(String relativePath) async {
+    var directoryPath = p.posix.dirname(relativePath);
+    while (directoryPath != '.' && directoryPath.isNotEmpty) {
+      final absoluteDirectoryPath = resolveWorkTreePath(directoryPath);
+      final directory = Directory(absoluteDirectoryPath);
+      if (!await directory.exists()) {
+        directoryPath = p.posix.dirname(directoryPath);
+        continue;
+      }
+
+      final children = await directory.list(followLinks: false).toList();
+      if (children.isNotEmpty) {
+        return;
+      }
+
+      await directory.delete();
+      directoryPath = p.posix.dirname(directoryPath);
+    }
+  }
+
+  Future<void> _writeTreeSnapshotEntryToWorkTree(
+    String relativePath,
+    _GitTreeSnapshotEntry entry,
+  ) async {
+    final absolutePath = resolveWorkTreePath(relativePath);
+    final entityType = await FileSystemEntity.type(
+      absolutePath,
+      followLinks: false,
+    );
+    if (entityType == FileSystemEntityType.file) {
+      await File(absolutePath).delete();
+    } else if (entityType == FileSystemEntityType.link) {
+      await Link(absolutePath).delete();
+    } else if (entityType == FileSystemEntityType.directory) {
+      await Directory(absolutePath).delete(recursive: true);
+    }
+
+    await Directory(p.dirname(absolutePath)).create(recursive: true);
+    final bytes = await _readBlobObjectBytes(entry.objectId);
+    if (entry.mode == '120000') {
+      await Link(absolutePath).create(String.fromCharCodes(bytes));
+      return;
+    }
+    await File(absolutePath).writeAsBytes(bytes, flush: true);
+  }
+
+  Future<void> _writeIndexForTreeEntries(
+    Map<String, _GitTreeSnapshotEntry> targetTreeEntries, {
+    required GitHashAlgorithm algorithm,
+    required GitIndex currentIndex,
+  }) async {
+    var updatedIndex = GitIndex(
+      version: currentIndex.version,
+      checksumAlgorithm: algorithm,
+    );
+    for (final path in targetTreeEntries.keys.toList()
+      ..sort(_comparePathDepthThenLexicographically)) {
+      updatedIndex = updatedIndex.withEntry(
+        await _createIndexEntryFromTreeSnapshot(
+          path,
+          targetTreeEntries[path]!,
+        ),
+      );
+    }
+    await writeIndex(
+      updatedIndex,
+      codec: GitIndexCodec(checksumAlgorithm: updatedIndex.checksumAlgorithm),
+    );
+  }
+
+  Future<GitIndexEntry> _createIndexEntryFromTreeSnapshot(
+    String relativePath,
+    _GitTreeSnapshotEntry entry,
+  ) async {
+    final absolutePath = resolveWorkTreePath(relativePath);
+    final stat = await FileStat.stat(absolutePath);
+    final fileSize = entry.mode == '120000'
+        ? (await Link(absolutePath).target()).codeUnits.length
+        : stat.size;
+
+    return GitIndexEntry(
+      ctimeSeconds: stat.changed.millisecondsSinceEpoch ~/ 1000,
+      ctimeNanoseconds: (stat.changed.microsecondsSinceEpoch % 1000000) * 1000,
+      mtimeSeconds: stat.modified.millisecondsSinceEpoch ~/ 1000,
+      mtimeNanoseconds: (stat.modified.microsecondsSinceEpoch % 1000000) * 1000,
+      device: stat.mode,
+      inode: 0,
+      mode: switch (entry.mode) {
+        '100644' => GitIndexEntry.regularFileMode,
+        '100755' => GitIndexEntry.executableFileMode,
+        '120000' => GitIndexEntry.symbolicLinkMode,
+        _ => throw StateError(
+            'Unsupported tree mode for checkout: ${entry.mode}.'),
+      },
+      userId: 0,
+      groupId: 0,
+      fileSize: fileSize,
+      objectId: entry.objectId,
+      path: relativePath,
+    );
   }
 
   Future<Map<String, _GitTreeSnapshotEntry>> _readReferenceTreeEntries(
@@ -1084,6 +2703,23 @@ final class GitRepository {
         ),
       _ => throw StateError(
           'Working tree snapshot paths must resolve to files or symbolic links.',
+        ),
+    };
+  }
+
+  Future<List<int>> _readWorkTreeFileBytes(String relativePath) async {
+    final absolutePath = resolveWorkTreePath(relativePath);
+    final entityType = await FileSystemEntity.type(
+      absolutePath,
+      followLinks: false,
+    );
+
+    return switch (entityType) {
+      FileSystemEntityType.file => await File(absolutePath).readAsBytes(),
+      FileSystemEntityType.link =>
+        (await Link(absolutePath).target()).codeUnits,
+      _ => throw StateError(
+          'Working tree diff paths must resolve to files or symbolic links.',
         ),
     };
   }
@@ -1209,6 +2845,228 @@ final class GitRepository {
 
     return leftBytes.length - rightBytes.length;
   }
+
+  static GitDiffEntry _buildDiffEntry({
+    required String path,
+    required GitDiffChangeType changeType,
+    required String? oldMode,
+    required String? newMode,
+    required GitObjectId? oldObjectId,
+    required GitObjectId? newObjectId,
+    required List<int>? oldBytes,
+    required List<int>? newBytes,
+  }) {
+    final binary = _isBinaryDiffBytes(oldBytes) || _isBinaryDiffBytes(newBytes);
+    return GitDiffEntry(
+      path: path,
+      changeType: changeType,
+      oldMode: oldMode,
+      newMode: newMode,
+      oldObjectId: oldObjectId,
+      newObjectId: newObjectId,
+      binary: binary,
+      hunks: binary
+          ? const []
+          : _buildUnifiedDiffHunks(
+              oldBytes == null ? '' : _decodeDiffText(oldBytes),
+              newBytes == null ? '' : _decodeDiffText(newBytes),
+            ),
+    );
+  }
+
+  static bool _isBinaryDiffBytes(List<int>? bytes) {
+    if (bytes == null) {
+      return false;
+    }
+    if (bytes.contains(0)) {
+      return true;
+    }
+    try {
+      utf8.decode(bytes);
+      return false;
+    } on FormatException {
+      return true;
+    }
+  }
+
+  static String _decodeDiffText(List<int> bytes) {
+    return utf8.decode(bytes);
+  }
+
+  static List<GitDiffHunk> _buildUnifiedDiffHunks(
+    String oldText,
+    String newText, {
+    int contextLines = 3,
+  }) {
+    final oldLines = _splitDiffLines(oldText);
+    final newLines = _splitDiffLines(newText);
+    final operations = _buildDiffOperations(oldLines, newLines);
+    final changedIndices = <int>[
+      for (var index = 0; index < operations.length; index++)
+        if (operations[index].type != GitDiffLineType.context) index,
+    ];
+    if (changedIndices.isEmpty) {
+      return const [];
+    }
+
+    final hunks = <GitDiffHunk>[];
+    var groupStart = changedIndices.first;
+    var previousChange = changedIndices.first;
+
+    for (final changedIndex in changedIndices.skip(1)) {
+      if (changedIndex - previousChange > (contextLines * 2) + 1) {
+        hunks.add(
+          _buildDiffHunkFromOperationRange(
+            operations,
+            start: groupStart,
+            end: previousChange,
+            contextLines: contextLines,
+          ),
+        );
+        groupStart = changedIndex;
+      }
+      previousChange = changedIndex;
+    }
+
+    hunks.add(
+      _buildDiffHunkFromOperationRange(
+        operations,
+        start: groupStart,
+        end: previousChange,
+        contextLines: contextLines,
+      ),
+    );
+    return hunks;
+  }
+
+  static GitDiffHunk _buildDiffHunkFromOperationRange(
+    List<_GitDiffOperation> operations, {
+    required int start,
+    required int end,
+    required int contextLines,
+  }) {
+    final hunkStart = start - contextLines < 0 ? 0 : start - contextLines;
+    final hunkEnd = end + contextLines + 1 > operations.length
+        ? operations.length
+        : end + contextLines + 1;
+    final hunkOperations = operations.sublist(hunkStart, hunkEnd);
+
+    return GitDiffHunk(
+      oldStart: operations[hunkStart].oldLineNumber,
+      oldLineCount: hunkOperations
+          .where((operation) => operation.type != GitDiffLineType.addition)
+          .length,
+      newStart: operations[hunkStart].newLineNumber,
+      newLineCount: hunkOperations
+          .where((operation) => operation.type != GitDiffLineType.deletion)
+          .length,
+      lines: [
+        for (final operation in hunkOperations)
+          GitDiffLine(
+            type: operation.type,
+            text: operation.text,
+          ),
+      ],
+    );
+  }
+
+  static List<String> _splitDiffLines(String text) {
+    if (text.isEmpty) {
+      return const [];
+    }
+
+    final lines = <String>[];
+    var start = 0;
+    for (var index = 0; index < text.length; index++) {
+      if (text.codeUnitAt(index) != 0x0a) {
+        continue;
+      }
+      lines.add(text.substring(start, index + 1));
+      start = index + 1;
+    }
+    if (start < text.length) {
+      lines.add(text.substring(start));
+    }
+    return lines;
+  }
+
+  static List<_GitDiffOperation> _buildDiffOperations(
+    List<String> oldLines,
+    List<String> newLines,
+  ) {
+    final matrix = List.generate(
+      oldLines.length + 1,
+      (_) => List<int>.filled(newLines.length + 1, 0),
+    );
+
+    for (var oldIndex = oldLines.length - 1; oldIndex >= 0; oldIndex--) {
+      for (var newIndex = newLines.length - 1; newIndex >= 0; newIndex--) {
+        if (oldLines[oldIndex] == newLines[newIndex]) {
+          matrix[oldIndex][newIndex] = matrix[oldIndex + 1][newIndex + 1] + 1;
+        } else {
+          final skipOld = matrix[oldIndex + 1][newIndex];
+          final skipNew = matrix[oldIndex][newIndex + 1];
+          matrix[oldIndex][newIndex] = skipOld >= skipNew ? skipOld : skipNew;
+        }
+      }
+    }
+
+    final operations = <_GitDiffOperation>[];
+    var oldIndex = 0;
+    var newIndex = 0;
+    var oldLineNumber = 1;
+    var newLineNumber = 1;
+
+    while (oldIndex < oldLines.length || newIndex < newLines.length) {
+      if (oldIndex < oldLines.length &&
+          newIndex < newLines.length &&
+          oldLines[oldIndex] == newLines[newIndex]) {
+        operations.add(
+          _GitDiffOperation(
+            type: GitDiffLineType.context,
+            text: oldLines[oldIndex],
+            oldLineNumber: oldLineNumber,
+            newLineNumber: newLineNumber,
+          ),
+        );
+        oldIndex++;
+        newIndex++;
+        oldLineNumber++;
+        newLineNumber++;
+        continue;
+      }
+
+      final preferDeletion = newIndex == newLines.length ||
+          (oldIndex < oldLines.length &&
+              matrix[oldIndex + 1][newIndex] >= matrix[oldIndex][newIndex + 1]);
+      if (preferDeletion) {
+        operations.add(
+          _GitDiffOperation(
+            type: GitDiffLineType.deletion,
+            text: oldLines[oldIndex],
+            oldLineNumber: oldLineNumber,
+            newLineNumber: newLineNumber,
+          ),
+        );
+        oldIndex++;
+        oldLineNumber++;
+        continue;
+      }
+
+      operations.add(
+        _GitDiffOperation(
+          type: GitDiffLineType.addition,
+          text: newLines[newIndex],
+          oldLineNumber: oldLineNumber,
+          newLineNumber: newLineNumber,
+        ),
+      );
+      newIndex++;
+      newLineNumber++;
+    }
+
+    return operations;
+  }
 }
 
 final class _GitTreeSnapshotEntry {
@@ -1229,4 +3087,96 @@ final class _GitWorkTreeSnapshotEntry {
 
   final GitObjectId objectId;
   final String mode;
+}
+
+final class _GitDiffOperation {
+  const _GitDiffOperation({
+    required this.type,
+    required this.text,
+    required this.oldLineNumber,
+    required this.newLineNumber,
+  });
+
+  final GitDiffLineType type;
+  final String text;
+  final int oldLineNumber;
+  final int newLineNumber;
+}
+
+final class _GitApplyPlan {
+  const _GitApplyPlan({
+    required this.result,
+    this.writePlan,
+  });
+
+  final GitApplyFileResult result;
+  final _GitApplyWritePlan? writePlan;
+}
+
+final class _GitApplyWritePlan {
+  const _GitApplyWritePlan({
+    required this.path,
+    required this.mode,
+    required this.delete,
+    required this.text,
+  });
+
+  final String path;
+  final String? mode;
+  final bool delete;
+  final String text;
+}
+
+final class _GitThreeWayMergeResult {
+  const _GitThreeWayMergeResult({
+    required this.mergedText,
+    required this.conflicts,
+  });
+
+  final String mergedText;
+  final List<GitApplyConflict> conflicts;
+}
+
+final class _GitTextChange {
+  const _GitTextChange({
+    required this.baseStart,
+    required this.baseEnd,
+    required this.replacement,
+  });
+
+  final int baseStart;
+  final int baseEnd;
+  final List<String> replacement;
+}
+
+final class _GitIgnoreRule {
+  const _GitIgnoreRule({
+    required this.pattern,
+    required this.source,
+    required this.sourceDirectory,
+    required this.lineNumber,
+    required this.negated,
+    required this.directoryOnly,
+    required this.basenameOnly,
+    required this.matcher,
+  });
+
+  final String pattern;
+  final String source;
+  final String sourceDirectory;
+  final int lineNumber;
+  final bool negated;
+  final bool directoryOnly;
+  final bool basenameOnly;
+  final Pattern matcher;
+}
+
+final class _GitIgnoreSubject {
+  const _GitIgnoreSubject({
+    required this.path,
+    required this.isDirectory,
+  });
+
+  final String path;
+  final bool isDirectory;
 }

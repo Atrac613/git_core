@@ -19,7 +19,12 @@ staging helpers, staged tree writing, commit/tree parsing, packfile and pack
 index encoding/decoding, commit writing, delta application, thin-pack base
 resolution, and minimal porcelain-style `add(...)`, `commit(...)`, and
 `status(...)` flows plus inspection helpers like `lsFiles(...)`,
-`revParse(...)`, and `show(...)` rather than shelling out to the Git CLI.
+`revParse(...)`, `show(...)`, `diff(...)`, `log(...)`, `checkIgnore(...)`,
+and `mergeBase(...)` plus deterministic and 3-way work tree patch application
+through `apply(...)`, structured conflict results for agents, and unified diff
+parsing/encoding through `GitDiffCodec` plus focused `branch(...)`,
+`branches(...)`, and `checkout(...)` support rather than shelling out to the
+Git CLI.
 
 ## Initial API
 
@@ -82,14 +87,14 @@ print(head.name);
 - [x] Basic porcelain
   Build minimal `add(...)`, `commit(...)`, and status-style APIs on top of the
   plumbing layers without depending on the `git` CLI.
-- [ ] Everyday inspection commands
+- [x] Everyday inspection commands
   Expand beyond `status(...)`, `lsFiles(...)`, `revParse(...)`, and `show(...)`
   with `diff(...)`, `log(...)`, `checkIgnore(...)`, and `mergeBase(...)` on top
   of the index, working tree, and commit plumbing.
-- [ ] Patch application and conflict reporting
+- [x] Patch application and conflict reporting
   Add `apply(...)` support, starting with deterministic patch application and
   growing into 3-way apply plus structured conflict results for agents.
-- [ ] Branch and checkout flows
+- [x] Branch and checkout flows
   Add `branch(...)` plus `switch(...)` / `checkout(...)` style behavior for ref
   changes and working tree updates.
 - [ ] History editing
