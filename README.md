@@ -62,6 +62,53 @@ if (repo != null) {
 print(head.name);
 ```
 
+## Roadmap
+
+- [x] Repository and object database primitives
+  Repository discovery, object ids, loose object read/write, refs, commit/tree
+  parsing, packfile support, pack indexes, and thin-pack base resolution.
+- [ ] Index support
+  Read and write `.git/index`, model index entries and stages, and preserve stat
+  metadata needed for staging changes.
+- [ ] Working tree plumbing
+  Add focused APIs for hashing files from the working tree, updating index
+  entries, and writing trees from staged content.
+- [ ] Commit plumbing
+  Implement `write-tree` / `commit-tree` style flows, HEAD parent resolution,
+  and ref updates needed to create commits safely.
+- [ ] Basic porcelain
+  Build minimal `add(...)`, `commit(...)`, and status-style APIs on top of the
+  plumbing layers without depending on the `git` CLI.
+- [ ] Everyday inspection commands
+  Add `status(...)`, `diff(...)`, `log(...)`, `lsFiles(...)`,
+  `checkIgnore(...)`, `revParse(...)`, `show(...)`, and `mergeBase(...)` on top
+  of the index, working tree, and commit plumbing.
+- [ ] Patch application and conflict reporting
+  Add `apply(...)` support, starting with deterministic patch application and
+  growing into 3-way apply plus structured conflict results for agents.
+- [ ] Branch and checkout flows
+  Add `branch(...)` plus `switch(...)` / `checkout(...)` style behavior for ref
+  changes and working tree updates.
+- [ ] History editing
+  Add `reset(...)` and `restore(...)` support on top of refs, index, and
+  working tree plumbing, starting with the core `soft`, `mixed`, and `hard`
+  behaviors.
+- [ ] Agent-safe workspace flows
+  Add `worktree(...)`, dry-run modes, stable ordering, atomic updates, and
+  structured operation results so coding agents can make and recover from
+  changes safely.
+- [ ] Remote transport and sync
+  Implement the remote plumbing needed for `fetch(...)`, `push(...)`, and
+  `pull(...)`, including remote refs, pack negotiation, fetch/upload flows, and
+  safe local integration points.
+- [ ] Integration commands
+  Add `merge(...)` and `clone(...)` once remote transport and local commit/index
+  plumbing are stable enough to support them cleanly.
+- [ ] Follow-up ergonomics
+  Expand pathspec handling, ignore integration, reflog support, `stash(...)`,
+  author/date overrides, and other quality-of-life behaviors after the basic
+  flow works.
+
 ## Contributing
 
 Commit messages should be written in English and follow the Conventional
