@@ -8,10 +8,62 @@ final class GitCommitSignature {
     required this.timezoneOffset,
   });
 
+  factory GitCommitSignature.fromDateTime({
+    required String name,
+    required String email,
+    required DateTime timestamp,
+  }) {
+    final localTimestamp = timestamp.toLocal();
+    return GitCommitSignature(
+      name: name,
+      email: email,
+      timestampSeconds: localTimestamp.millisecondsSinceEpoch ~/ 1000,
+      timezoneOffset: _formatTimezoneOffset(localTimestamp.timeZoneOffset),
+    );
+  }
+
   final String name;
   final String email;
   final int timestampSeconds;
   final String timezoneOffset;
+
+  GitCommitSignature copyWith({
+    String? name,
+    String? email,
+    int? timestampSeconds,
+    String? timezoneOffset,
+    DateTime? timestamp,
+  }) {
+    if (timestamp != null &&
+        (timestampSeconds != null || timezoneOffset != null)) {
+      throw ArgumentError(
+        'timestamp cannot be combined with timestampSeconds or timezoneOffset.',
+      );
+    }
+    if (timestamp != null) {
+      final localTimestamp = timestamp.toLocal();
+      return GitCommitSignature(
+        name: name ?? this.name,
+        email: email ?? this.email,
+        timestampSeconds: localTimestamp.millisecondsSinceEpoch ~/ 1000,
+        timezoneOffset: _formatTimezoneOffset(localTimestamp.timeZoneOffset),
+      );
+    }
+    return GitCommitSignature(
+      name: name ?? this.name,
+      email: email ?? this.email,
+      timestampSeconds: timestampSeconds ?? this.timestampSeconds,
+      timezoneOffset: timezoneOffset ?? this.timezoneOffset,
+    );
+  }
+
+  static String _formatTimezoneOffset(Duration offset) {
+    final sign = offset.isNegative ? '-' : '+';
+    final absoluteOffset = offset.abs();
+    final hours = absoluteOffset.inHours.toString().padLeft(2, '0');
+    final minutes = (absoluteOffset.inMinutes % 60).toString().padLeft(2, '0');
+    return '$sign$hours$minutes';
+  }
 }
 
 final class GitCommitHeader {

@@ -212,6 +212,49 @@ void main() {
     });
   });
 
+  group('GitCommitSignature', () {
+    test('builds signatures from DateTime instances', () {
+      final timestamp = DateTime.fromMillisecondsSinceEpoch(1700000000000);
+      final signature = GitCommitSignature.fromDateTime(
+        name: 'Alice Example',
+        email: 'alice@example.com',
+        timestamp: timestamp,
+      );
+
+      expect(signature.name, 'Alice Example');
+      expect(signature.email, 'alice@example.com');
+      expect(signature.timestampSeconds, 1700000000);
+      expect(signature.timezoneOffset, matches(RegExp(r'^[+-]\d{4}$')));
+    });
+
+    test('supports copyWith date overrides', () {
+      const signature = GitCommitSignature(
+        name: 'Alice Example',
+        email: 'alice@example.com',
+        timestampSeconds: 1700000000,
+        timezoneOffset: '+0900',
+      );
+
+      final updated = signature.copyWith(
+        name: 'Bob Example',
+        timestamp: DateTime.fromMillisecondsSinceEpoch(1700000100000),
+      );
+
+      expect(updated.name, 'Bob Example');
+      expect(updated.email, 'alice@example.com');
+      expect(updated.timestampSeconds, 1700000100);
+      expect(updated.timezoneOffset, matches(RegExp(r'^[+-]\d{4}$')));
+      expect(signature.name, 'Alice Example');
+      expect(
+        () => signature.copyWith(
+          timestamp: DateTime.fromMillisecondsSinceEpoch(1700000200000),
+          timestampSeconds: 1700000200,
+        ),
+        throwsArgumentError,
+      );
+    });
+  });
+
   group('GitDeltaCodec', () {
     test('encodes and decodes delta instructions', () {
       final delta = GitDelta(

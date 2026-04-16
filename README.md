@@ -25,7 +25,9 @@ patch application through `apply(...)`, structured conflict results for agents,
 and unified diff parsing/encoding through `GitDiffCodec` plus focused
 `branch(...)`, `branches(...)`, and `checkout(...)` support plus
 `reset(...)` / `restore(...)` history editing helpers plus linked
-`worktree(...)` planning with dry-run operation results plus remote
+`worktree(...)` planning with dry-run operation results plus `stash(...)` /
+`stashApply(...)`, pathspec-aware file filtering, ignore-aware listings, reflog
+reading, and `GitCommitSignature` date override helpers, plus remote
 configuration and remote-tracking ref helpers, plus filesystem-remote
 `fetch(...)` / `push(...)` / fast-forward `pull(...)` plumbing plus basic
 filesystem `clone(...)` and text-oriented `merge(...)`, including pack-backed
@@ -118,7 +120,7 @@ print(head.name);
 - [x] Integration commands
   Add `merge(...)` and `clone(...)` once remote transport and local commit/index
   plumbing are stable enough to support them cleanly.
-- [ ] Follow-up ergonomics
+- [x] Follow-up ergonomics
   Expand pathspec handling, ignore integration, reflog support, `stash(...)`,
   author/date overrides, and other quality-of-life behaviors after the basic
   flow works.

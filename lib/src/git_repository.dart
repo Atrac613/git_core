@@ -2992,12 +2992,10 @@ final class GitRepository {
     final email = environment['GIT_COMMITTER_EMAIL'] ??
         environment['GIT_AUTHOR_EMAIL'] ??
         '$name@localhost';
-    final now = DateTime.now().toLocal();
-    return GitCommitSignature(
+    return GitCommitSignature.fromDateTime(
       name: name,
       email: email,
-      timestampSeconds: now.millisecondsSinceEpoch ~/ 1000,
-      timezoneOffset: _formatTimezoneOffset(now.timeZoneOffset),
+      timestamp: DateTime.now(),
     );
   }
 
@@ -3043,14 +3041,6 @@ final class GitRepository {
       return 'refs/stash';
     }
     return trimmed.startsWith('refs/') ? trimmed : 'refs/heads/$trimmed';
-  }
-
-  static String _formatTimezoneOffset(Duration offset) {
-    final sign = offset.isNegative ? '-' : '+';
-    final absoluteOffset = offset.abs();
-    final hours = absoluteOffset.inHours.toString().padLeft(2, '0');
-    final minutes = (absoluteOffset.inMinutes % 60).toString().padLeft(2, '0');
-    return '$sign$hours$minutes';
   }
 
   static String _normalizeRemoteName(String name) {
