@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import 'git_apply.dart';
 import 'git_branch.dart';
 import 'git_hash_algorithm.dart';
+import 'git_clone.dart';
 import 'git_commit.dart';
 import 'git_commit_codec.dart';
 import 'git_checkout.dart';
@@ -133,6 +134,81 @@ final class GitRepository {
       }
       currentPath = parentPath;
     }
+  }
+
+  static Future<GitCloneResult> clone(
+    String remoteUrl,
+    String path, {
+    String remoteName = 'origin',
+    String? branchName,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitTreeCodec? treeCodec,
+  }) async {
+    final normalizedPath = _normalizePath(path);
+    await _ensureCloneTargetReady(normalizedPath);
+
+    final repository = GitRepository.workTree(normalizedPath);
+    await _initializeRepositoryLayout(repository.gitDirectoryPath);
+
+    final normalizedRemoteName = _normalizeRemoteName(remoteName);
+    final remoteRepository = await _openFilesystemRemoteRepository(
+      remoteUrl,
+      basePath: Directory.current.path,
+      operation: 'clone(...)',
+    );
+    final remoteHeadReference = await remoteRepository.readReference('HEAD');
+    final targetReferenceName = branchName == null
+        ? remoteHeadReference?.targetReferenceName
+        : _normalizeBranchReferenceName(branchName);
+    if (targetReferenceName == null ||
+        !targetReferenceName.startsWith('refs/heads/')) {
+      throw StateError(
+        'clone(...) requires the remote HEAD or branchName to resolve '
+        'to a branch.',
+      );
+    }
+
+    await repository.setRemote(
+      GitRemote(
+        name: normalizedRemoteName,
+        url: remoteUrl.trim(),
+      ),
+    );
+    final fetchResult = await repository.fetch(
+      normalizedRemoteName,
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+    final branchShortName = _branchShortName(targetReferenceName);
+    final trackingReferenceName =
+        'refs/remotes/$normalizedRemoteName/$branchShortName';
+    final trackingObjectId = await repository.resolveReferenceObjectId(
+      trackingReferenceName,
+    );
+    if (trackingObjectId == null) {
+      throw StateError(
+        'Remote branch does not exist: $normalizedRemoteName/$branchShortName.',
+      );
+    }
+
+    final checkoutResult = await repository.checkout(
+      branchShortName,
+      create: true,
+      startPoint: trackingReferenceName,
+      force: true,
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+
+    return GitCloneResult(
+      path: normalizedPath,
+      gitDirectoryPath: repository.gitDirectoryPath,
+      remoteName: normalizedRemoteName,
+      remoteUrl: remoteUrl.trim(),
+      referenceName: checkoutResult.referenceName!,
+      objectId: checkoutResult.objectId,
+      fetchResult: fetchResult,
+    );
   }
 
   Future<bool> isValid() async {
@@ -390,6 +466,8 @@ final class GitRepository {
 
     final remoteRepository = await _openFilesystemRemoteRepository(
       configuredRemote.url,
+      basePath: path,
+      operation: 'fetch(...)',
     );
     final mappings = await _expandFetchRefSpecs(
       refSpecs?.toList() ?? configuredRemote.fetchRefSpecs,
@@ -476,6 +554,8 @@ final class GitRepository {
 
     final remoteRepository = await _openFilesystemRemoteRepository(
       configuredRemote.url,
+      basePath: path,
+      operation: 'push(...)',
     );
     final mappings = await _expandPushRefSpecs(
       remoteRepository,
@@ -582,6 +662,8 @@ final class GitRepository {
         'refs/remotes/$normalizedRemoteName/$branchName';
     final remoteRepository = await _openFilesystemRemoteRepository(
       configuredRemote.url,
+      basePath: path,
+      operation: 'pull(...)',
     );
     final fetchResult = await fetch(
       normalizedRemoteName,
@@ -2257,8 +2339,53 @@ final class GitRepository {
     );
   }
 
-  Future<GitRepository> _openFilesystemRemoteRepository(
-      String remoteUrl) async {
+  static Future<void> _ensureCloneTargetReady(String targetPath) async {
+    final entityType = await FileSystemEntity.type(
+      targetPath,
+      followLinks: false,
+    );
+    if (entityType == FileSystemEntityType.notFound) {
+      await Directory(targetPath).create(recursive: true);
+      return;
+    }
+    if (entityType == FileSystemEntityType.directory) {
+      final entries =
+          await Directory(targetPath).list(followLinks: false).toList();
+      if (entries.isNotEmpty) {
+        throw StateError(
+          'Clone target directory must be empty: $targetPath.',
+        );
+      }
+      return;
+    }
+    throw StateError(
+      'Clone target path must be an empty directory: $targetPath.',
+    );
+  }
+
+  static Future<void> _initializeRepositoryLayout(
+      String gitDirectoryPath) async {
+    final gitDirectory = Directory(gitDirectoryPath);
+    await Directory(p.join(gitDirectory.path, 'objects')).create(
+      recursive: true,
+    );
+    await Directory(p.join(gitDirectory.path, 'refs')).create(
+      recursive: true,
+    );
+    await Directory(p.join(gitDirectory.path, 'info')).create(
+      recursive: true,
+    );
+    await File(p.join(gitDirectory.path, 'HEAD')).writeAsString(
+      'ref: refs/heads/main\n',
+      flush: true,
+    );
+  }
+
+  static Future<GitRepository> _openFilesystemRemoteRepository(
+    String remoteUrl, {
+    required String basePath,
+    required String operation,
+  }) async {
     final trimmedUrl = remoteUrl.trim();
     if (trimmedUrl.isEmpty) {
       throw StateError('Remote URL must not be empty.');
@@ -2271,11 +2398,11 @@ final class GitRepository {
       );
     } else if (trimmedUrl.contains('://')) {
       throw UnsupportedError(
-        'Only filesystem remotes are supported by fetch(...).',
+        'Only filesystem remotes are supported by $operation.',
       );
     } else {
       remotePath =
-          p.isAbsolute(trimmedUrl) ? trimmedUrl : p.join(path, trimmedUrl);
+          p.isAbsolute(trimmedUrl) ? trimmedUrl : p.join(basePath, trimmedUrl);
     }
 
     final repository = await GitRepository.discover(remotePath);

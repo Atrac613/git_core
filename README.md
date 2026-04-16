@@ -27,7 +27,8 @@ parsing/encoding through `GitDiffCodec` plus focused `branch(...)`,
 `restore(...)` history editing helpers plus linked `worktree(...)` planning
 with dry-run operation results plus remote configuration and remote-tracking ref
 helpers, plus filesystem-remote `fetch(...)` / `push(...)` / fast-forward
-`pull(...)` plumbing, rather than shelling out to the Git CLI.
+`pull(...)` plumbing plus basic filesystem `clone(...)`, rather than shelling
+out to the Git CLI.
 
 ## Initial API
 

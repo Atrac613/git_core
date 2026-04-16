@@ -3142,6 +3142,163 @@ void main() {
       expect(await localReadme.readAsString(), 'local only\n');
     });
 
+    test('clones a filesystem remote and checks out its head branch', () async {
+      final sourceFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      final cloneRoot = await Directory.systemTemp.createTemp(
+        'git_core_clone_fixture_',
+      );
+      addTearDown(() => sourceFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+      addTearDown(() => cloneRoot.delete(recursive: true));
+
+      final sourceRepository = sourceFixture.repository;
+      final sourceReadme =
+          File(p.join(sourceFixture.workTree.path, 'README.md'));
+      final clonePath = p.join(cloneRoot.path, 'clone');
+
+      await sourceRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+      await sourceReadme.writeAsString('base\n');
+      await sourceRepository.add(['README.md']);
+      final commitId = await sourceRepository.commit(
+        author: _signature(1700000000),
+        message: 'Base commit\n',
+      );
+      await sourceRepository.push('origin');
+
+      final result = await GitRepository.clone(
+        remoteFixture.directory.path,
+        clonePath,
+      );
+      final repository = (await GitRepository.discover(result.path))!;
+
+      expect(result.referenceName, 'refs/heads/main');
+      expect(result.objectId, commitId);
+      expect(await File(p.join(result.path, 'README.md')).readAsString(),
+          'base\n');
+      expect(
+        await repository.resolveReferenceObjectId('refs/heads/main'),
+        commitId,
+      );
+      expect(
+        await repository.resolveReferenceObjectId('refs/remotes/origin/main'),
+        commitId,
+      );
+      expect((await repository.remote('origin'))?.url,
+          remoteFixture.directory.path);
+    });
+
+    test('clones an explicit remote branch', () async {
+      final sourceFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      final cloneRoot = await Directory.systemTemp.createTemp(
+        'git_core_clone_branch_fixture_',
+      );
+      addTearDown(() => sourceFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+      addTearDown(() => cloneRoot.delete(recursive: true));
+
+      final sourceRepository = sourceFixture.repository;
+      final sourceReadme =
+          File(p.join(sourceFixture.workTree.path, 'README.md'));
+      final clonePath = p.join(cloneRoot.path, 'clone');
+
+      await sourceRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+      await sourceReadme.writeAsString('main\n');
+      await sourceRepository.add(['README.md']);
+      await sourceRepository.commit(
+        author: _signature(1700000000),
+        message: 'Main commit\n',
+      );
+      await sourceRepository.push('origin');
+
+      await sourceRepository.checkout(
+        'topic',
+        create: true,
+        force: true,
+      );
+      await sourceReadme.writeAsString('topic\n');
+      await sourceRepository.add(['README.md']);
+      final topicCommitId = await sourceRepository.commit(
+        author: _signature(1700000100),
+        message: 'Topic commit\n',
+      );
+      await sourceRepository.push('origin');
+
+      final result = await GitRepository.clone(
+        remoteFixture.directory.path,
+        clonePath,
+        branchName: 'topic',
+      );
+      final repository = (await GitRepository.discover(result.path))!;
+
+      expect(result.referenceName, 'refs/heads/topic');
+      expect(result.objectId, topicCommitId);
+      expect(
+        await File(p.join(result.path, 'README.md')).readAsString(),
+        'topic\n',
+      );
+      expect(
+        await repository.resolveReferenceObjectId('refs/remotes/origin/main'),
+        isNotNull,
+      );
+      expect(
+        await repository.resolveReferenceObjectId('refs/remotes/origin/topic'),
+        topicCommitId,
+      );
+    });
+
+    test('rejects cloning into a non-empty target directory', () async {
+      final sourceFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      final cloneRoot = await Directory.systemTemp.createTemp(
+        'git_core_clone_nonempty_fixture_',
+      );
+      final clonePath = p.join(cloneRoot.path, 'clone');
+      addTearDown(() => sourceFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+      addTearDown(() => cloneRoot.delete(recursive: true));
+
+      final sourceRepository = sourceFixture.repository;
+      final sourceReadme =
+          File(p.join(sourceFixture.workTree.path, 'README.md'));
+
+      await sourceRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+      await sourceReadme.writeAsString('base\n');
+      await sourceRepository.add(['README.md']);
+      await sourceRepository.commit(
+        author: _signature(1700000000),
+        message: 'Base commit\n',
+      );
+      await sourceRepository.push('origin');
+
+      await Directory(clonePath).create(recursive: true);
+      await File(p.join(clonePath, 'placeholder.txt')).writeAsString('busy\n');
+
+      expect(
+        GitRepository.clone(
+          remoteFixture.directory.path,
+          clonePath,
+        ),
+        throwsStateError,
+      );
+    });
+
     test('creates a linked worktree with a new branch', () async {
       final rootDirectory = await Directory.systemTemp.createTemp(
         'git_core_worktree_add_',
