@@ -252,6 +252,26 @@ void main() {
     });
   });
 
+  group('GitRefSpec', () {
+    test('parses force-updating fetch refspecs', () {
+      final refSpec = GitRefSpec.parse('+refs/heads/*:refs/remotes/origin/*');
+
+      expect(refSpec.force, isTrue);
+      expect(refSpec.source, 'refs/heads/*');
+      expect(refSpec.destination, 'refs/remotes/origin/*');
+      expect(refSpec.storageValue, '+refs/heads/*:refs/remotes/origin/*');
+    });
+
+    test('parses source-only refspecs', () {
+      final refSpec = GitRefSpec.parse('refs/tags/v1.0');
+
+      expect(refSpec.force, isFalse);
+      expect(refSpec.source, 'refs/tags/v1.0');
+      expect(refSpec.destination, isNull);
+      expect(refSpec.storageValue, 'refs/tags/v1.0');
+    });
+  });
+
   group('GitDiffCodec', () {
     test('encodes and decodes unified diff entries', () {
       final entries = [
@@ -2468,6 +2488,120 @@ void main() {
       final repository = fixture.repository;
 
       expect(await repository.deleteReference('refs/heads/missing'), isFalse);
+    });
+
+    test('writes, reads, lists, and deletes remotes from config', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final origin = await repository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: 'https://example.com/origin.git',
+          fetchRefSpecs: [
+            GitRefSpec.parse('+refs/heads/*:refs/remotes/origin/*'),
+          ],
+        ),
+      );
+      await repository.setRemote(
+        GitRemote(
+          name: 'upstream',
+          url: 'https://example.com/upstream.git',
+          pushUrl: 'ssh://example.com/upstream.git',
+          fetchRefSpecs: [
+            GitRefSpec.parse('+refs/heads/*:refs/remotes/upstream/*'),
+          ],
+        ),
+      );
+
+      final remotes = await repository.remotes();
+      final restoredOrigin = await repository.remote('origin');
+      final deleted = await repository.deleteRemote('upstream');
+      final configContents =
+          await File(repository.configFilePath).readAsString();
+
+      expect(origin.name, 'origin');
+      expect(origin.url, 'https://example.com/origin.git');
+      expect(remotes.map((remote) => remote.name), ['origin', 'upstream']);
+      expect(restoredOrigin, isNotNull);
+      expect(restoredOrigin!.fetchRefSpecs.single.storageValue,
+          '+refs/heads/*:refs/remotes/origin/*');
+      expect(deleted, isTrue);
+      expect(await repository.remote('upstream'), isNull);
+      expect(configContents, contains('[remote "origin"]'));
+      expect(configContents, contains('url = https://example.com/origin.git'));
+      expect(configContents, isNot(contains('[remote "upstream"]')));
+    });
+
+    test('preserves unrelated config sections when updating remotes', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(repository.configFilePath).writeAsString(
+        '[core]\n'
+        '\trepositoryformatversion = 0\n',
+      );
+
+      await repository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: 'https://example.com/origin.git',
+        ),
+      );
+
+      final configContents =
+          await File(repository.configFilePath).readAsString();
+
+      expect(configContents, contains('[core]'));
+      expect(configContents, contains('repositoryformatversion = 0'));
+      expect(configContents, contains('[remote "origin"]'));
+    });
+
+    test('writes, lists, and deletes remote tracking references', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await repository.add(['README.md']);
+      final commitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      final writtenReference = await repository.writeRemoteReference(
+        'origin',
+        'main',
+        commitId,
+      );
+      await repository.writeRemoteReference(
+        'origin',
+        'topic/demo',
+        commitId,
+      );
+
+      final originReferences = await repository.remoteReferences('origin');
+      final allReferences = await repository.remoteReferences();
+      final deleted = await repository.deleteRemoteReference('origin', 'main');
+
+      expect(writtenReference.referenceName, 'refs/remotes/origin/main');
+      expect(
+        originReferences.map((reference) => reference.referenceName),
+        orderedEquals([
+          'refs/remotes/origin/main',
+          'refs/remotes/origin/topic/demo',
+        ]),
+      );
+      expect(allReferences, hasLength(2));
+      expect(deleted, isTrue);
+      expect(
+        await repository.remoteReferences('origin'),
+        hasLength(1),
+      );
     });
 
     test('creates a linked worktree with a new branch', () async {

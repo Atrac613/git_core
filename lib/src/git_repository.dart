@@ -21,7 +21,10 @@ import 'git_object.dart';
 import 'git_object_id.dart';
 import 'git_object_type.dart';
 import 'git_reference.dart';
+import 'git_refspec.dart';
 import 'git_reset.dart';
+import 'git_remote.dart';
+import 'git_remote_reference.dart';
 import 'git_restore.dart';
 import 'git_status.dart';
 import 'git_tree.dart';
@@ -68,6 +71,8 @@ final class GitRepository {
   String get referenceDirectoryPath => p.join(commonDirectoryPath, 'refs');
 
   String get indexFilePath => p.join(gitDirectoryPath, 'index');
+
+  String get configFilePath => p.join(commonDirectoryPath, 'config');
 
   String get worktreesDirectoryPath => p.join(commonDirectoryPath, 'worktrees');
 
@@ -191,6 +196,180 @@ final class GitRepository {
 
     await referenceFile.delete();
     return true;
+  }
+
+  Future<List<GitRemote>> remotes() async {
+    final document = await _readConfigDocument();
+    final remotes = <GitRemote>[
+      for (final section in document.sections)
+        if (_isRemoteConfigSection(section)) _remoteFromConfigSection(section),
+    ]..sort((left, right) => left.name.compareTo(right.name));
+    return remotes;
+  }
+
+  Future<GitRemote?> remote(String name) async {
+    final normalizedName = _normalizeRemoteName(name);
+    final document = await _readConfigDocument();
+    for (final section in document.sections) {
+      if (_isRemoteConfigSection(section) &&
+          section.subsection == normalizedName) {
+        return _remoteFromConfigSection(section);
+      }
+    }
+    return null;
+  }
+
+  Future<GitRemote> setRemote(GitRemote remote) async {
+    final normalizedName = _normalizeRemoteName(remote.name);
+    final normalizedUrl = remote.url.trim();
+    if (normalizedUrl.isEmpty) {
+      throw ArgumentError.value(
+          remote.url, 'remote.url', 'URL must not be empty.');
+    }
+
+    final fetchRefSpecs = remote.fetchRefSpecs.isEmpty
+        ? [GitRefSpec.parse('+refs/heads/*:refs/remotes/$normalizedName/*')]
+        : remote.fetchRefSpecs;
+    final normalizedRemote = GitRemote(
+      name: normalizedName,
+      url: normalizedUrl,
+      fetchRefSpecs: fetchRefSpecs,
+      pushUrl: remote.pushUrl?.trim().isEmpty ?? true
+          ? null
+          : remote.pushUrl!.trim(),
+    );
+
+    final document = await _readConfigDocument();
+    final updatedSections = <_GitConfigSection>[];
+    var replaced = false;
+    for (final section in document.sections) {
+      if (_isRemoteConfigSection(section) &&
+          section.subsection == normalizedName) {
+        if (!replaced) {
+          updatedSections.add(_buildRemoteConfigSection(normalizedRemote));
+          replaced = true;
+        }
+      } else {
+        updatedSections.add(section);
+      }
+    }
+    if (!replaced) {
+      updatedSections.add(_buildRemoteConfigSection(normalizedRemote));
+    }
+
+    await _writeConfigDocument(
+      _GitConfigDocument(
+        preamble: document.preamble,
+        sections: updatedSections,
+      ),
+    );
+    return normalizedRemote;
+  }
+
+  Future<bool> deleteRemote(String name) async {
+    final normalizedName = _normalizeRemoteName(name);
+    final document = await _readConfigDocument();
+    final updatedSections = [
+      for (final section in document.sections)
+        if (!(_isRemoteConfigSection(section) &&
+            section.subsection == normalizedName))
+          section,
+    ];
+    if (updatedSections.length == document.sections.length) {
+      return false;
+    }
+
+    await _writeConfigDocument(
+      _GitConfigDocument(
+        preamble: document.preamble,
+        sections: updatedSections,
+      ),
+    );
+    return true;
+  }
+
+  Future<List<GitRemoteReference>> remoteReferences(
+      [String? remoteName]) async {
+    final remotesDirectory =
+        Directory(p.join(referenceDirectoryPath, 'remotes'));
+    if (!await remotesDirectory.exists()) {
+      return const <GitRemoteReference>[];
+    }
+
+    final normalizedRemoteName =
+        remoteName == null ? null : _normalizeRemoteName(remoteName);
+    final targetDirectoryPath = normalizedRemoteName == null
+        ? remotesDirectory.path
+        : p.join(remotesDirectory.path, normalizedRemoteName);
+    final targetDirectory = Directory(targetDirectoryPath);
+    if (!await targetDirectory.exists()) {
+      return const <GitRemoteReference>[];
+    }
+
+    final references = <GitRemoteReference>[];
+    await for (final entity
+        in targetDirectory.list(recursive: true, followLinks: false)) {
+      if (entity is! File) {
+        continue;
+      }
+
+      final relativePath = p.posix.joinAll(
+        p.split(
+          p.relative(
+            entity.path,
+            from: remotesDirectory.path,
+          ),
+        ),
+      );
+      final parts = p.posix.split(relativePath);
+      if (parts.length < 2) {
+        continue;
+      }
+      final resolvedRemoteName = parts.first;
+      final name = p.posix.joinAll(parts.skip(1));
+      final referenceName = 'refs/remotes/$resolvedRemoteName/$name';
+      final objectId = await resolveReferenceObjectId(referenceName);
+      if (objectId == null) {
+        continue;
+      }
+      references.add(
+        GitRemoteReference(
+          remoteName: resolvedRemoteName,
+          name: name,
+          referenceName: referenceName,
+          objectId: objectId,
+        ),
+      );
+    }
+
+    references.sort(
+      (left, right) => left.referenceName.compareTo(right.referenceName),
+    );
+    return references;
+  }
+
+  Future<GitRemoteReference> writeRemoteReference(
+    String remoteName,
+    String name,
+    GitObjectId objectId,
+  ) async {
+    final normalizedRemoteName = _normalizeRemoteName(remoteName);
+    final normalizedName = _normalizeRemoteReferenceName(name);
+    final referenceName = 'refs/remotes/$normalizedRemoteName/$normalizedName';
+    await writeReference(GitReference.direct(referenceName, objectId));
+    return GitRemoteReference(
+      remoteName: normalizedRemoteName,
+      name: normalizedName,
+      referenceName: referenceName,
+      objectId: objectId,
+    );
+  }
+
+  Future<bool> deleteRemoteReference(String remoteName, String name) {
+    final normalizedRemoteName = _normalizeRemoteName(remoteName);
+    final normalizedName = _normalizeRemoteReferenceName(name);
+    return deleteReference(
+        'refs/remotes/$normalizedRemoteName/$normalizedName');
   }
 
   Future<GitObjectId?> resolveReferenceObjectId(String referenceName) {
@@ -1567,6 +1746,191 @@ final class GitRepository {
     return normalized == 'HEAD'
         ? headFilePath
         : p.join(commonDirectoryPath, normalized);
+  }
+
+  static String _normalizeRemoteName(String name) {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError.value(name, 'name', 'Remote name must not be empty.');
+    }
+    if (trimmed.contains(RegExp(r'[\s/\\]'))) {
+      throw ArgumentError.value(
+        name,
+        'name',
+        'Remote name must not contain whitespace or path separators.',
+      );
+    }
+    return trimmed;
+  }
+
+  String _normalizeRemoteReferenceName(String name) {
+    final normalized = _normalizeRelativeWorkTreePath(name);
+    if (normalized == '.' || normalized.isEmpty) {
+      throw ArgumentError.value(
+        name,
+        'name',
+        'Remote reference name must not be empty.',
+      );
+    }
+    return normalized;
+  }
+
+  Future<_GitConfigDocument> _readConfigDocument() async {
+    final configFile = File(configFilePath);
+    if (!await configFile.exists()) {
+      return const _GitConfigDocument(
+        preamble: <String>[],
+        sections: <_GitConfigSection>[],
+      );
+    }
+
+    final lines = await configFile.readAsLines();
+    final preamble = <String>[];
+    final sections = <_GitConfigSection>[];
+    _GitConfigSection? currentSection;
+
+    for (final line in lines) {
+      if (_parseConfigSectionHeader(line) case final parsedHeader?) {
+        if (currentSection != null) {
+          sections.add(currentSection);
+        }
+        currentSection = _GitConfigSection(
+          headerLine: line,
+          name: parsedHeader.name,
+          subsection: parsedHeader.subsection,
+          bodyLines: const [],
+        );
+        continue;
+      }
+
+      if (currentSection == null) {
+        preamble.add(line);
+      } else {
+        currentSection = currentSection.copyWith(
+          bodyLines: [
+            ...currentSection.bodyLines,
+            line,
+          ],
+        );
+      }
+    }
+
+    if (currentSection != null) {
+      sections.add(currentSection);
+    }
+
+    return _GitConfigDocument(
+      preamble: preamble,
+      sections: sections,
+    );
+  }
+
+  Future<void> _writeConfigDocument(_GitConfigDocument document) async {
+    final lines = <String>[
+      ...document.preamble,
+    ];
+
+    for (final section in document.sections) {
+      if (lines.isNotEmpty && lines.last.trim().isNotEmpty) {
+        lines.add('');
+      }
+      lines.add(section.headerLine);
+      lines.addAll(section.bodyLines);
+    }
+
+    final configFile = File(configFilePath);
+    await configFile.parent.create(recursive: true);
+    final contents =
+        lines.isEmpty ? '' : '${lines.join('\n')}${lines.isEmpty ? '' : '\n'}';
+    await configFile.writeAsString(contents, flush: true);
+  }
+
+  static ({String name, String? subsection})? _parseConfigSectionHeader(
+    String line,
+  ) {
+    final match = RegExp(
+      r'^\s*\[([^\s"\]]+)(?:\s+"([^"]+)")?\]\s*$',
+    ).firstMatch(line);
+    if (match == null) {
+      return null;
+    }
+    return (
+      name: match.group(1)!.trim().toLowerCase(),
+      subsection: match.group(2),
+    );
+  }
+
+  static ({String key, String value})? _parseConfigKeyValue(String line) {
+    final trimmed = line.trim();
+    if (trimmed.isEmpty || trimmed.startsWith('#') || trimmed.startsWith(';')) {
+      return null;
+    }
+
+    final separatorIndex = trimmed.indexOf('=');
+    if (separatorIndex == -1) {
+      return (
+        key: trimmed.toLowerCase(),
+        value: 'true',
+      );
+    }
+
+    return (
+      key: trimmed.substring(0, separatorIndex).trim().toLowerCase(),
+      value: trimmed.substring(separatorIndex + 1).trim(),
+    );
+  }
+
+  static bool _isRemoteConfigSection(_GitConfigSection section) {
+    return section.name == 'remote' && section.subsection != null;
+  }
+
+  static GitRemote _remoteFromConfigSection(_GitConfigSection section) {
+    final fetchRefSpecs = <GitRefSpec>[];
+    String? url;
+    String? pushUrl;
+
+    for (final line in section.bodyLines) {
+      final keyValue = _parseConfigKeyValue(line);
+      if (keyValue == null) {
+        continue;
+      }
+      switch (keyValue.key) {
+        case 'url':
+          url = keyValue.value;
+        case 'pushurl':
+          pushUrl = keyValue.value;
+        case 'fetch':
+          fetchRefSpecs.add(GitRefSpec.parse(keyValue.value));
+      }
+    }
+
+    if (url == null || url.isEmpty) {
+      throw FormatException(
+        'Remote config section is missing a url entry.',
+        section.subsection,
+      );
+    }
+
+    return GitRemote(
+      name: section.subsection!,
+      url: url,
+      fetchRefSpecs: fetchRefSpecs,
+      pushUrl: pushUrl,
+    );
+  }
+
+  static _GitConfigSection _buildRemoteConfigSection(GitRemote remote) {
+    return _GitConfigSection(
+      headerLine: '[remote "${remote.name}"]',
+      name: 'remote',
+      subsection: remote.name,
+      bodyLines: [
+        '\turl = ${remote.url}',
+        if (remote.pushUrl != null) '\tpushurl = ${remote.pushUrl}',
+        for (final fetchRefSpec in remote.fetchRefSpecs)
+          '\tfetch = ${fetchRefSpec.storageValue}',
+      ],
+    );
   }
 
   Future<GitObjectId?> _resolveReferenceObjectId(
@@ -3811,4 +4175,42 @@ final class _GitIgnoreSubject {
 
   final String path;
   final bool isDirectory;
+}
+
+final class _GitConfigDocument {
+  const _GitConfigDocument({
+    required this.preamble,
+    required this.sections,
+  });
+
+  final List<String> preamble;
+  final List<_GitConfigSection> sections;
+}
+
+final class _GitConfigSection {
+  const _GitConfigSection({
+    required this.headerLine,
+    required this.name,
+    required this.subsection,
+    required this.bodyLines,
+  });
+
+  final String headerLine;
+  final String name;
+  final String? subsection;
+  final List<String> bodyLines;
+
+  _GitConfigSection copyWith({
+    String? headerLine,
+    String? name,
+    String? subsection,
+    List<String>? bodyLines,
+  }) {
+    return _GitConfigSection(
+      headerLine: headerLine ?? this.headerLine,
+      name: name ?? this.name,
+      subsection: subsection ?? this.subsection,
+      bodyLines: bodyLines ?? this.bodyLines,
+    );
+  }
 }
