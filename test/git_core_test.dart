@@ -356,6 +356,123 @@ void main() {
     });
   });
 
+  group('GitPackIndexCodec', () {
+    test('builds and round-trips an index for a pack file', () {
+      final blob = GitObject.blob('hello'.codeUnits);
+      final commit = GitObject.commit('tree deadbeef\n\nmsg\n'.codeUnits);
+      final pack = GitPack(
+        entries: [
+          GitPackObjectEntry(blob),
+          GitPackObjectEntry(commit),
+        ],
+      );
+
+      final packBytes = const GitPackCodec().encode(pack);
+      final index = const GitPackIndexCodec().build(
+        packBytes,
+        objectIdsInPackOrder: [
+          blob.id(),
+          commit.id(),
+        ],
+      );
+      final decoded = const GitPackIndexCodec().decode(
+        const GitPackIndexCodec().encode(index),
+      );
+
+      expect(index.packChecksum, isNotNull);
+      expect(index.checksum, isNotNull);
+      expect(decoded.checksumAlgorithm, GitHashAlgorithm.sha1);
+      expect(decoded.packChecksum, index.packChecksum);
+      expect(decoded.checksum, index.checksum);
+      expect(decoded.objectCount, 2);
+      expect(
+        decoded.entries.map((entry) => entry.objectId.hex).toList(),
+        orderedEquals(([blob.id().hex, commit.id().hex]..sort())),
+      );
+
+      final blobEntry = decoded.entryForObjectId(blob.id());
+      expect(blobEntry, isNotNull);
+      expect(blobEntry!.offset, 12);
+      expect(blobEntry.crc32, isPositive);
+
+      final commitEntry = decoded.entryForObjectId(commit.id());
+      expect(commitEntry, isNotNull);
+      expect(commitEntry!.offset, greaterThan(blobEntry.offset));
+      expect(commitEntry.crc32, isPositive);
+    });
+
+    test('encodes and decodes large offsets', () {
+      final index = GitPackIndex(
+        entries: [
+          GitPackIndexEntry(
+            objectId: GitObjectId.fromHex(
+              '0123456789abcdef0123456789abcdef01234567',
+            ),
+            offset: 0x80000005,
+            crc32: 0x12345678,
+          ),
+          GitPackIndexEntry(
+            objectId: GitObjectId.fromHex(
+              '89abcdef0123456789abcdef0123456789abcdef',
+            ),
+            offset: 12,
+            crc32: 0x9abcdef0,
+          ),
+        ],
+        packChecksum: GitObjectId.fromHex(
+          'fedcba9876543210fedcba9876543210fedcba98',
+        ),
+      );
+
+      final decoded = const GitPackIndexCodec().decode(
+        const GitPackIndexCodec().encode(index),
+      );
+
+      expect(decoded.entries.first.offset, 0x80000005);
+      expect(decoded.entries.first.crc32, 0x12345678);
+      expect(decoded.entries.last.offset, 12);
+      expect(decoded.entries.last.crc32, 0x9abcdef0);
+    });
+
+    test('supports sha256 pack indexes', () {
+      final object = GitObject.blob('hello'.codeUnits);
+      final pack = GitPack(
+        checksumAlgorithm: GitHashAlgorithm.sha256,
+        entries: [
+          GitPackObjectEntry(object),
+        ],
+      );
+
+      final packBytes = const GitPackCodec(
+        checksumAlgorithm: GitHashAlgorithm.sha256,
+      ).encode(pack);
+      final index = const GitPackIndexCodec(
+        checksumAlgorithm: GitHashAlgorithm.sha256,
+      ).build(
+        packBytes,
+        objectIdsInPackOrder: [
+          object.id(algorithm: GitHashAlgorithm.sha256),
+        ],
+      );
+      final decoded = const GitPackIndexCodec(
+        checksumAlgorithm: GitHashAlgorithm.sha256,
+      ).decode(
+        const GitPackIndexCodec(checksumAlgorithm: GitHashAlgorithm.sha256)
+            .encode(index),
+      );
+
+      expect(decoded.checksumAlgorithm, GitHashAlgorithm.sha256);
+      expect(decoded.packChecksum!.isSha256, isTrue);
+      expect(decoded.checksum!.isSha256, isTrue);
+      expect(
+        decoded.entryForObjectId(
+          object.id(algorithm: GitHashAlgorithm.sha256),
+        ),
+        isNotNull,
+      );
+    });
+  });
+
   group('GitRepository', () {
     test('builds work tree layout paths', () {
       final repository = GitRepository.workTree('/tmp/example');

@@ -7,13 +7,12 @@ import 'git_hash_algorithm.dart';
 import 'git_object.dart';
 import 'git_object_id.dart';
 import 'git_pack.dart';
+import 'git_pack_codec_support.dart';
 
 final class GitPackCodec {
   const GitPackCodec({
     this.checksumAlgorithm = GitHashAlgorithm.sha1,
   });
-
-  static const String signature = 'PACK';
 
   final GitHashAlgorithm checksumAlgorithm;
 
@@ -34,13 +33,12 @@ final class GitPackCodec {
     }
 
     final bytes = BytesBuilder();
-    bytes.add(signature.codeUnits);
-    bytes.add(_encodeUint32(pack.version));
-    bytes.add(_encodeUint32(pack.entries.length));
+    bytes.add(gitPackSignature.codeUnits);
+    bytes.add(encodeGitUint32(pack.version));
+    bytes.add(encodeGitUint32(pack.entries.length));
 
     for (final entry in pack.entries) {
-      final entryBytes = _encodeEntry(entry);
-      bytes.add(entryBytes);
+      bytes.add(_encodeEntry(entry));
     }
 
     final withoutChecksum = bytes.takeBytes();
@@ -62,7 +60,7 @@ final class GitPackCodec {
     );
 
     final actualSignature = input.readString(size: 4, utf8: false);
-    if (actualSignature != signature) {
+    if (actualSignature != gitPackSignature) {
       throw FormatException('Pack signature is invalid.', actualSignature);
     }
 
@@ -115,7 +113,7 @@ final class GitPackCodec {
 
   Uint8List _encodeEntry(GitPackEntry entry) {
     final bytes = BytesBuilder();
-    bytes.add(_encodeEntryHeader(entry.type, entry.objectSize));
+    bytes.add(encodeGitPackEntryHeader(entry.type, entry.objectSize));
 
     switch (entry) {
       case GitPackObjectEntry(:final object):
@@ -124,7 +122,7 @@ final class GitPackCodec {
           :final baseOffsetDistance,
           :final deltaBytes,
         ):
-        bytes.add(_encodeOffsetDistance(baseOffsetDistance));
+        bytes.add(encodeGitPackOffsetDistance(baseOffsetDistance));
         bytes.add(zlib.encode(deltaBytes));
       case GitPackReferenceDeltaEntry(
           :final baseObjectId,
@@ -145,13 +143,14 @@ final class GitPackCodec {
   }
 
   GitPackEntry _decodeEntry(archive.InputStream input) {
-    final header = _decodeEntryHeader(input);
+    final header = decodeGitPackEntryHeader(input);
+
     switch (header.type) {
       case GitPackEntryType.commit ||
             GitPackEntryType.tree ||
             GitPackEntryType.blob ||
             GitPackEntryType.tag:
-        final body = _inflateOneStream(input);
+        final body = inflateGitPackZlibStream(input);
         if (body.length != header.objectSize) {
           throw FormatException(
             'Pack object size does not match the decoded body size.',
@@ -162,8 +161,8 @@ final class GitPackCodec {
           GitObject(header.type.objectType!, body),
         );
       case GitPackEntryType.offsetDelta:
-        final baseOffsetDistance = _decodeOffsetDistance(input);
-        final deltaBytes = _inflateOneStream(input);
+        final baseOffsetDistance = decodeGitPackOffsetDistance(input);
+        final deltaBytes = inflateGitPackZlibStream(input);
         return GitPackOffsetDeltaEntry(
           baseOffsetDistance: baseOffsetDistance,
           deltaBytes: deltaBytes,
@@ -173,123 +172,12 @@ final class GitPackCodec {
         final baseObjectId = GitObjectId.fromBytes(
           input.readBytes(checksumAlgorithm.digestLength).toUint8List(),
         );
-        final deltaBytes = _inflateOneStream(input);
+        final deltaBytes = inflateGitPackZlibStream(input);
         return GitPackReferenceDeltaEntry(
           baseObjectId: baseObjectId,
           deltaBytes: deltaBytes,
           objectSize: header.objectSize,
         );
     }
-  }
-
-  Uint8List _inflateOneStream(archive.InputStream input) {
-    final cmf = input.readByte();
-    final flg = input.readByte();
-    final method = cmf & 0x0f;
-    final hasDictionary = (flg & 0x20) != 0;
-
-    if (method != 8) {
-      throw FormatException('Unsupported zlib compression method.', method);
-    }
-    if (((cmf << 8) + flg) % 31 != 0) {
-      throw const FormatException('Invalid zlib header checksum.');
-    }
-    if (hasDictionary) {
-      throw const FormatException(
-          'Zlib preset dictionaries are not supported.');
-    }
-
-    final output = archive.Inflate.stream(input).getBytes();
-    final expectedAdler32 = input.readUint32();
-    final actualAdler32 = archive.getAdler32(output);
-    if (expectedAdler32 != actualAdler32) {
-      throw FormatException(
-        'Zlib Adler-32 checksum does not match the inflated output.',
-        expectedAdler32,
-      );
-    }
-    return output;
-  }
-
-  Uint8List _encodeUint32(int value) {
-    final byteData = ByteData(4)..setUint32(0, value, Endian.big);
-    return byteData.buffer.asUint8List();
-  }
-
-  Uint8List _encodeEntryHeader(GitPackEntryType type, int objectSize) {
-    if (objectSize < 0) {
-      throw ArgumentError.value(
-        objectSize,
-        'objectSize',
-        'Pack entry object size must not be negative.',
-      );
-    }
-
-    final bytes = <int>[];
-    var remaining = objectSize;
-    var byte = (type.code << 4) | (remaining & 0x0f);
-    remaining >>= 4;
-    if (remaining > 0) {
-      byte |= 0x80;
-    }
-    bytes.add(byte);
-
-    while (remaining > 0) {
-      var nextByte = remaining & 0x7f;
-      remaining >>= 7;
-      if (remaining > 0) {
-        nextByte |= 0x80;
-      }
-      bytes.add(nextByte);
-    }
-
-    return Uint8List.fromList(bytes);
-  }
-
-  ({GitPackEntryType type, int objectSize}) _decodeEntryHeader(
-    archive.InputStream input,
-  ) {
-    var byte = input.readByte();
-    final type = GitPackEntryType.fromCode((byte >> 4) & 0x07);
-    var objectSize = byte & 0x0f;
-    var shift = 4;
-
-    while ((byte & 0x80) != 0) {
-      byte = input.readByte();
-      objectSize |= (byte & 0x7f) << shift;
-      shift += 7;
-    }
-
-    return (type: type, objectSize: objectSize);
-  }
-
-  Uint8List _encodeOffsetDistance(int value) {
-    if (value <= 0) {
-      throw ArgumentError.value(
-        value,
-        'value',
-        'Pack offset delta base distance must be positive.',
-      );
-    }
-
-    final bytes = <int>[value & 0x7f];
-    var remaining = value;
-    while ((remaining >>= 7) != 0) {
-      remaining -= 1;
-      bytes.add(0x80 | (remaining & 0x7f));
-    }
-    return Uint8List.fromList(bytes.reversed.toList(growable: false));
-  }
-
-  int _decodeOffsetDistance(archive.InputStream input) {
-    var byte = input.readByte();
-    var value = byte & 0x7f;
-
-    while ((byte & 0x80) != 0) {
-      byte = input.readByte();
-      value = ((value + 1) << 7) | (byte & 0x7f);
-    }
-
-    return value;
   }
 }
