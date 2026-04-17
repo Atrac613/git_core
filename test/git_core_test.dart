@@ -3915,6 +3915,68 @@ void main() {
       );
     });
 
+    test('fetches from a smart HTTP remote with configured auth headers',
+        () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createWorkTreeRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.workTree.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      final remoteRepository = remoteFixture.repository;
+      await File(p.join(remoteFixture.workTree.path, 'README.md'))
+          .writeAsString(
+        'smart fetch\n',
+      );
+      await remoteRepository.add(['README.md']);
+      final commitId = await remoteRepository.commit(
+        author: _signature(1700000000),
+        message: 'Smart HTTP commit\n',
+      );
+      final serverInfo = await _serveSmartHttpRepository(
+        remoteRepository,
+        requiredHeaders: const {
+          'Authorization': 'Bearer test-token',
+        },
+      );
+      addTearDown(() => serverInfo.server.close(force: true));
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: serverInfo.baseUrl,
+        ),
+      );
+
+      await expectLater(
+        localRepository.fetch('origin'),
+        throwsStateError,
+      );
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: serverInfo.baseUrl,
+          httpHeaders: const {
+            'Authorization': 'Bearer test-token',
+          },
+        ),
+      );
+
+      final result = await localRepository.fetch('origin');
+
+      expect(result.references.single.status, GitFetchReferenceStatus.updated);
+      expect(
+        await localRepository
+            .resolveReferenceObjectId('refs/remotes/origin/main'),
+        commitId,
+      );
+      expect(
+        (await localRepository.readObject(commitId))?.type,
+        GitObjectType.commit,
+      );
+    });
+
     test('fetches larger packed histories from filesystem remotes', () async {
       final localFixture = await _createWorkTreeRepository();
       final remoteFixture = await _createWorkTreeRepository();
@@ -4524,6 +4586,52 @@ void main() {
       expect(await localReadme.readAsString(), 'remote update\n');
     });
 
+    test('pull fast-forwards from a smart HTTP remote', () async {
+      final sourceFixture = await _createWorkTreeRepository();
+      final cloneRoot = await Directory.systemTemp.createTemp(
+        'git_core_smart_http_pull_fixture_',
+      );
+      addTearDown(() => sourceFixture.workTree.delete(recursive: true));
+      addTearDown(() => cloneRoot.delete(recursive: true));
+
+      final sourceRepository = sourceFixture.repository;
+      final sourceReadme =
+          File(p.join(sourceFixture.workTree.path, 'README.md'));
+
+      await sourceReadme.writeAsString('base\n');
+      await sourceRepository.add(['README.md']);
+      await sourceRepository.commit(
+        author: _signature(1700000000),
+        message: 'Base commit\n',
+      );
+      final serverInfo = await _serveSmartHttpRepository(sourceRepository);
+      addTearDown(() => serverInfo.server.close(force: true));
+
+      final clonePath = p.join(cloneRoot.path, 'clone');
+      await GitRepository.clone(serverInfo.baseUrl, clonePath);
+      final localRepository = (await GitRepository.discover(clonePath))!;
+
+      await sourceReadme.writeAsString('remote change\n');
+      await sourceRepository.add(['README.md']);
+      final remoteCommitId = await sourceRepository.commit(
+        author: _signature(1700000100),
+        message: 'Remote change\n',
+      );
+
+      final result = await localRepository.pull('origin');
+
+      expect(result.status, GitPullStatus.updated);
+      expect(result.targetObjectId, remoteCommitId);
+      expect(
+        await localRepository.resolveReferenceObjectId('refs/heads/main'),
+        remoteCommitId,
+      );
+      expect(
+        await File(p.join(clonePath, 'README.md')).readAsString(),
+        'remote change\n',
+      );
+    });
+
     test('supports dry-run pulls without writing refs, objects, or work tree',
         () async {
       final sourceFixture = await _createWorkTreeRepository();
@@ -4886,6 +4994,54 @@ void main() {
       expect(result.objectId, commitId);
       expect(await File(p.join(clonePath, 'README.md')).readAsString(),
           'http clone\n');
+    });
+
+    test('clones a smart HTTP remote and checks out its head branch', () async {
+      final sourceFixture = await _createWorkTreeRepository();
+      final cloneRoot = await Directory.systemTemp.createTemp(
+        'git_core_smart_http_clone_fixture_',
+      );
+      addTearDown(() => sourceFixture.workTree.delete(recursive: true));
+      addTearDown(() => cloneRoot.delete(recursive: true));
+
+      final sourceRepository = sourceFixture.repository;
+      final sourceReadme =
+          File(p.join(sourceFixture.workTree.path, 'README.md'));
+      await sourceReadme.writeAsString('smart http clone\n');
+      final sourceIndex = await sourceRepository.add(['README.md']);
+      final commitId = await sourceRepository.commitIndex(
+        sourceIndex,
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+      final serverInfo = await _serveSmartHttpRepository(
+        sourceRepository,
+        requiredHeaders: const {
+          'Authorization': 'Bearer smart-clone',
+        },
+      );
+      addTearDown(() => serverInfo.server.close(force: true));
+
+      final clonePath = p.join(cloneRoot.path, 'clone');
+      final result = await GitRepository.clone(
+        serverInfo.baseUrl,
+        clonePath,
+        httpHeaders: const {
+          'Authorization': 'Bearer smart-clone',
+        },
+      );
+
+      expect(result.referenceName, 'refs/heads/main');
+      expect(result.objectId, commitId);
+      expect(
+        await File(p.join(clonePath, 'README.md')).readAsString(),
+        'smart http clone\n',
+      );
+      expect(
+        (await (await GitRepository.discover(clonePath))!.remote('origin'))
+            ?.httpHeaders['Authorization'],
+        'Bearer smart-clone',
+      );
     });
 
     test('rejects cloning into a non-empty target directory', () async {
@@ -5533,6 +5689,290 @@ Future<({HttpServer server, String baseUrl})> _serveGitDirectory(
     server: server,
     baseUrl: 'http://${server.address.host}:${server.port}/',
   );
+}
+
+Future<({HttpServer server, String baseUrl})> _serveSmartHttpRepository(
+  GitRepository repository, {
+  Map<String, String> requiredHeaders = const {},
+}) async {
+  final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  server.listen((request) async {
+    if (!_matchesRequiredHeaders(request, requiredHeaders)) {
+      request.response.statusCode = HttpStatus.unauthorized;
+      request.response.write('missing required headers');
+      await request.response.close();
+      return;
+    }
+
+    if (request.uri.path == '/info/refs' &&
+        request.uri.queryParameters['service'] == 'git-upload-pack') {
+      final bytes = await _buildSmartHttpAdvertisement(
+        repository,
+        service: 'git-upload-pack',
+      );
+      request.response.statusCode = HttpStatus.ok;
+      request.response.headers.set(
+        HttpHeaders.contentTypeHeader,
+        'application/x-git-upload-pack-advertisement',
+      );
+      request.response.contentLength = bytes.length;
+      request.response.add(bytes);
+      await request.response.close();
+      return;
+    }
+
+    if (request.uri.path == '/git-upload-pack' && request.method == 'POST') {
+      final body = await request.fold<List<int>>(
+        <int>[],
+        (bytes, chunk) => bytes..addAll(chunk),
+      );
+      final parsedRequest = _parseSmartUploadPackRequest(body);
+      final objectIds = await _collectReachableObjectIdsFromRepository(
+        repository,
+        parsedRequest.wants,
+        excludeRoots: parsedRequest.haves,
+      );
+      final packBytes = await repository.exportPack(objectIds);
+      final responseBytes = <int>[
+        ..._encodePktLine('NAK\n'),
+        ...packBytes,
+      ];
+      request.response.statusCode = HttpStatus.ok;
+      request.response.headers.set(
+        HttpHeaders.contentTypeHeader,
+        'application/x-git-upload-pack-result',
+      );
+      request.response.contentLength = responseBytes.length;
+      request.response.add(responseBytes);
+      await request.response.close();
+      return;
+    }
+
+    request.response.statusCode = HttpStatus.notFound;
+    await request.response.close();
+  });
+
+  return (
+    server: server,
+    baseUrl: 'http://${server.address.host}:${server.port}/',
+  );
+}
+
+bool _matchesRequiredHeaders(
+  HttpRequest request,
+  Map<String, String> requiredHeaders,
+) {
+  for (final header in requiredHeaders.entries) {
+    final actualValues = request.headers[header.key];
+    if (actualValues == null || !actualValues.contains(header.value)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+Future<List<int>> _buildSmartHttpAdvertisement(
+  GitRepository repository, {
+  required String service,
+}) async {
+  final responseBytes = <int>[
+    ..._encodePktLine('# service=$service\n'),
+    ..._pktFlush(),
+  ];
+  final references = await _listStoredReferences(repository);
+  final headReference = await repository.readReference('HEAD');
+  final headObjectId = await repository.resolveReferenceObjectId('HEAD');
+  final headTargetReferenceName = headReference?.targetReferenceName;
+
+  var wroteFirstLine = false;
+  if (headObjectId != null) {
+    responseBytes.addAll(
+      _encodePktLine(
+        '${headObjectId.hex} HEAD'
+        '${headTargetReferenceName == null ? '' : '\u0000symref=HEAD:$headTargetReferenceName'}\n',
+      ),
+    );
+    wroteFirstLine = true;
+  }
+
+  for (final reference in references) {
+    final suffix = !wroteFirstLine && headTargetReferenceName != null
+        ? '\u0000symref=HEAD:$headTargetReferenceName'
+        : '';
+    responseBytes.addAll(
+      _encodePktLine(
+        '${reference.objectId.hex} ${reference.referenceName}$suffix\n',
+      ),
+    );
+    wroteFirstLine = true;
+  }
+  responseBytes.addAll(_pktFlush());
+  return responseBytes;
+}
+
+Future<List<GitReferenceInfo>> _listStoredReferences(
+  GitRepository repository,
+) async {
+  final references = <GitReferenceInfo>[];
+  final refsDirectory = Directory(repository.referenceDirectoryPath);
+  if (!await refsDirectory.exists()) {
+    return references;
+  }
+
+  await for (final entity
+      in refsDirectory.list(recursive: true, followLinks: false)) {
+    if (entity is! File) {
+      continue;
+    }
+    final relativePath = p.posix.joinAll(
+      p.split(
+        p.relative(
+          entity.path,
+          from: refsDirectory.path,
+        ),
+      ),
+    );
+    final referenceName = 'refs/$relativePath';
+    final objectId = await repository.resolveReferenceObjectId(referenceName);
+    if (objectId == null) {
+      continue;
+    }
+    references.add(
+      GitReferenceInfo(
+        referenceName: referenceName,
+        name: p.posix.basename(referenceName),
+        objectId: objectId,
+      ),
+    );
+  }
+
+  references.sort(
+    (left, right) => left.referenceName.compareTo(right.referenceName),
+  );
+  return references;
+}
+
+({List<GitObjectId> wants, List<GitObjectId> haves})
+    _parseSmartUploadPackRequest(
+  List<int> bytes,
+) {
+  final wants = <GitObjectId>[];
+  final haves = <GitObjectId>[];
+  var offset = 0;
+  while (offset + 4 <= bytes.length) {
+    final length = _decodePktLineLength(bytes, offset);
+    if (length == null) {
+      break;
+    }
+    offset += 4;
+    if (length == 0) {
+      continue;
+    }
+    final payloadLength = length - 4;
+    if (payloadLength < 0 || offset + payloadLength > bytes.length) {
+      break;
+    }
+    final line = utf8
+        .decode(
+          bytes.sublist(offset, offset + payloadLength),
+          allowMalformed: true,
+        )
+        .trimRight();
+    offset += payloadLength;
+
+    if (line.startsWith('want ')) {
+      final parts = line.split(' ');
+      if (parts.length > 1 && GitObjectId.isValidHex(parts[1])) {
+        wants.add(GitObjectId.fromHex(parts[1]));
+      }
+    } else if (line.startsWith('have ')) {
+      final parts = line.split(' ');
+      if (parts.length > 1 && GitObjectId.isValidHex(parts[1])) {
+        haves.add(GitObjectId.fromHex(parts[1]));
+      }
+    }
+  }
+  return (wants: wants, haves: haves);
+}
+
+Future<List<GitObjectId>> _collectReachableObjectIdsFromRepository(
+  GitRepository repository,
+  Iterable<GitObjectId> rootObjectIds, {
+  Iterable<GitObjectId> excludeRoots = const <GitObjectId>[],
+}) async {
+  final excluded = await _collectReachableObjectIdsWithoutExclusions(
+    repository,
+    excludeRoots,
+  );
+  final reachable = await _collectReachableObjectIdsWithoutExclusions(
+    repository,
+    rootObjectIds,
+  );
+  return [
+    for (final objectId in reachable)
+      if (!excluded.contains(objectId)) objectId,
+  ];
+}
+
+Future<Set<GitObjectId>> _collectReachableObjectIdsWithoutExclusions(
+  GitRepository repository,
+  Iterable<GitObjectId> rootObjectIds,
+) async {
+  final reachable = <GitObjectId>[];
+  final queue = <GitObjectId>[
+    for (final objectId in rootObjectIds) objectId,
+  ];
+  final visited = <GitObjectId>{};
+
+  while (queue.isNotEmpty) {
+    final objectId = queue.removeLast();
+    if (!visited.add(objectId)) {
+      continue;
+    }
+    final object = await repository.readObject(objectId);
+    if (object == null) {
+      continue;
+    }
+    reachable.add(objectId);
+    switch (object.type) {
+      case GitObjectType.blob:
+        break;
+      case GitObjectType.commit:
+        final commit = const GitCommitCodec().decode(object.bytes);
+        queue.add(commit.tree);
+        queue.addAll(commit.parents);
+      case GitObjectType.tree:
+        final entries = const GitTreeCodec().decode(object.bytes);
+        queue.addAll(entries.map((entry) => entry.objectId));
+      case GitObjectType.tag:
+        final tag = const GitTagCodec().decode(object.bytes);
+        queue.add(tag.targetObjectId);
+    }
+  }
+
+  return reachable.toSet();
+}
+
+List<int> _encodePktLine(String text) {
+  final payload = utf8.encode(text);
+  final length = payload.length + 4;
+  return <int>[
+    ...ascii.encode(length.toRadixString(16).padLeft(4, '0')),
+    ...payload,
+  ];
+}
+
+List<int> _pktFlush() => const <int>[0x30, 0x30, 0x30, 0x30];
+
+int? _decodePktLineLength(List<int> bytes, int offset) {
+  if (offset + 4 > bytes.length) {
+    return null;
+  }
+  final text = ascii.decode(
+    bytes.sublist(offset, offset + 4),
+    allowInvalid: true,
+  );
+  return int.tryParse(text, radix: 16);
 }
 
 Future<({GitRepository repository, Directory workTree, File readme})>

@@ -154,6 +154,7 @@ final class GitRepository {
     String path, {
     String remoteName = 'origin',
     String? branchName,
+    Map<String, String> httpHeaders = const {},
     GitCommitCodec commitCodec = const GitCommitCodec(),
     GitTreeCodec? treeCodec,
   }) async {
@@ -168,6 +169,7 @@ final class GitRepository {
       remoteUrl,
       basePath: Directory.current.path,
       operation: 'clone(...)',
+      httpHeaders: httpHeaders,
     );
     final remoteHeadReference = await remoteTransport.readReference('HEAD');
     final targetReferenceName = branchName == null
@@ -185,6 +187,7 @@ final class GitRepository {
       GitRemote(
         name: normalizedRemoteName,
         url: remoteUrl.trim(),
+        httpHeaders: httpHeaders,
       ),
     );
     final fetchResult = await repository.fetch(
@@ -659,6 +662,7 @@ final class GitRepository {
       pushUrl: remote.pushUrl?.trim().isEmpty ?? true
           ? null
           : remote.pushUrl!.trim(),
+      httpHeaders: remote.httpHeaders,
     );
 
     final document = await _readConfigDocument();
@@ -811,6 +815,7 @@ final class GitRepository {
       configuredRemote.url,
       basePath: path,
       operation: 'fetch(...)',
+      httpHeaders: configuredRemote.httpHeaders,
     );
     final mappings = await _expandFetchRefSpecs(
       refSpecs?.toList() ?? configuredRemote.fetchRefSpecs,
@@ -900,6 +905,7 @@ final class GitRepository {
       pushRemoteUrl,
       basePath: path,
       operation: 'push(...)',
+      httpHeaders: configuredRemote.httpHeaders,
     );
     final remoteReferenceNames = await remoteTransport.listReferenceNamesUnder(
       'refs',
@@ -1055,6 +1061,7 @@ final class GitRepository {
             configuredRemote.url,
             basePath: path,
             operation: 'pull(...)',
+            httpHeaders: configuredRemote.httpHeaders,
           )
         : null;
 
@@ -3829,6 +3836,7 @@ final class GitRepository {
 
   static GitRemote _remoteFromConfigSection(_GitConfigSection section) {
     final fetchRefSpecs = <GitRefSpec>[];
+    final httpHeaders = <String, String>{};
     String? url;
     String? pushUrl;
 
@@ -3844,6 +3852,17 @@ final class GitRepository {
           pushUrl = keyValue.value;
         case 'fetch':
           fetchRefSpecs.add(GitRefSpec.parse(keyValue.value));
+        case 'httpheader':
+          final headerSeparator = keyValue.value.indexOf(':');
+          if (headerSeparator <= 0) {
+            continue;
+          }
+          final name = keyValue.value.substring(0, headerSeparator).trim();
+          final value = keyValue.value.substring(headerSeparator + 1).trim();
+          if (name.isEmpty) {
+            continue;
+          }
+          httpHeaders[name] = value;
       }
     }
 
@@ -3859,6 +3878,7 @@ final class GitRepository {
       url: url,
       fetchRefSpecs: fetchRefSpecs,
       pushUrl: pushUrl,
+      httpHeaders: httpHeaders,
     );
   }
 
@@ -3870,6 +3890,8 @@ final class GitRepository {
       bodyLines: [
         '\turl = ${remote.url}',
         if (remote.pushUrl != null) '\tpushurl = ${remote.pushUrl}',
+        for (final header in remote.httpHeaders.entries)
+          '\thttpHeader = ${header.key}: ${header.value}',
         for (final fetchRefSpec in remote.fetchRefSpecs)
           '\tfetch = ${fetchRefSpec.storageValue}',
       ],
@@ -3922,11 +3944,13 @@ final class GitRepository {
     String remoteUrl, {
     required String basePath,
     required String operation,
+    Map<String, String> httpHeaders = const {},
   }) async {
     return _GitRemoteTransport.open(
       remoteUrl,
       basePath: basePath,
       operation: operation,
+      httpHeaders: httpHeaders,
     );
   }
 
@@ -8071,17 +8095,20 @@ final class _GitRemoteTransport {
   _GitRemoteTransport._filesystem({
     required this.remoteUrl,
     required this.repository,
-  }) : httpBaseUri = null;
+  })  : httpBaseUri = null,
+        httpHeaders = const <String, String>{};
 
   _GitRemoteTransport._http({
     required this.remoteUrl,
     required this.httpBaseUri,
+    required this.httpHeaders,
   }) : repository = null;
 
   static Future<_GitRemoteTransport> open(
     String remoteUrl, {
     required String basePath,
     required String operation,
+    Map<String, String> httpHeaders = const {},
   }) async {
     final trimmedUrl = remoteUrl.trim();
     if (trimmedUrl.isEmpty) {
@@ -8098,14 +8125,10 @@ final class _GitRemoteTransport {
     final parsedUri = Uri.tryParse(trimmedUrl);
     if (parsedUri != null &&
         (parsedUri.scheme == 'http' || parsedUri.scheme == 'https')) {
-      if (operation == 'push(...)') {
-        throw UnsupportedError(
-          'HTTP remotes are read-only for push(...).',
-        );
-      }
       return _GitRemoteTransport._http(
         remoteUrl: trimmedUrl,
         httpBaseUri: _normalizeHttpBaseUri(parsedUri),
+        httpHeaders: httpHeaders,
       );
     }
 
@@ -8148,12 +8171,16 @@ final class _GitRemoteTransport {
   final String remoteUrl;
   final GitRepository? repository;
   final Uri? httpBaseUri;
+  final Map<String, String> httpHeaders;
 
   final Map<String, GitObjectId> _httpReferenceObjectIdsCache = {};
   GitReference? _httpHeadReferenceCache;
   List<String>? _httpPackNamesCache;
   final Map<String, List<int>> _httpPackIndexBytesCache = {};
   final Map<String, List<int>> _httpPackBytesCache = {};
+  final Map<GitObjectId, GitObject> _httpSmartObjectCache = {};
+  _GitSmartHttpAdvertisement? _httpUploadPackAdvertisementCache;
+  bool _didProbeHttpUploadPackAdvertisement = false;
 
   bool get bare => repository?.bare ?? true;
 
@@ -8167,6 +8194,12 @@ final class _GitRemoteTransport {
       if (cached != null) {
         return cached;
       }
+      final advertisement = await _loadHttpSmartUploadPackAdvertisement();
+      final smartHeadReference = advertisement?.headReference;
+      if (smartHeadReference != null) {
+        _httpHeadReferenceCache = smartHeadReference;
+        return smartHeadReference;
+      }
       final contents = await _fetchHttpText('HEAD');
       if (contents == null) {
         return null;
@@ -8177,6 +8210,12 @@ final class _GitRemoteTransport {
       );
       _httpHeadReferenceCache = reference;
       return reference;
+    }
+
+    final advertisedObjectId = (await _loadHttpSmartUploadPackAdvertisement())
+        ?.references[referenceName];
+    if (advertisedObjectId != null) {
+      return GitReference.direct(referenceName, advertisedObjectId);
     }
 
     final contents = await _fetchHttpText(referenceName);
@@ -8258,6 +8297,10 @@ final class _GitRemoteTransport {
     if (repository case final repository?) {
       return repository.readObject(objectId);
     }
+    final cached = _httpSmartObjectCache[objectId];
+    if (cached != null) {
+      return cached;
+    }
     return _readHttpObject(
       objectId,
       activePackNames: const <String>{},
@@ -8294,6 +8337,11 @@ final class _GitRemoteTransport {
     }
     if (objectIds.isEmpty) {
       return const <int>[];
+    }
+
+    final smartPackBytes = await _fetchSmartHttpPackBytes(objectIds);
+    if (smartPackBytes != null) {
+      return smartPackBytes;
     }
 
     final algorithm = objectIds.first.algorithm;
@@ -8333,6 +8381,17 @@ final class _GitRemoteTransport {
   Future<Map<String, GitObjectId>> _loadHttpReferenceObjectIds() async {
     if (_httpReferenceObjectIdsCache.isNotEmpty) {
       return _httpReferenceObjectIdsCache;
+    }
+
+    final advertisement = await _loadHttpSmartUploadPackAdvertisement();
+    if (advertisement != null) {
+      _httpReferenceObjectIdsCache.addAll(advertisement.references);
+      if (advertisement.headReference != null) {
+        _httpHeadReferenceCache ??= advertisement.headReference;
+      }
+      if (_httpReferenceObjectIdsCache.isNotEmpty) {
+        return _httpReferenceObjectIdsCache;
+      }
     }
 
     final infoRefsText = await _fetchHttpText('info/refs');
@@ -8378,60 +8437,275 @@ final class _GitRemoteTransport {
     GitObjectId objectId, {
     required Set<String> activePackNames,
   }) async {
+    final cachedObject = _httpSmartObjectCache[objectId];
+    if (cachedObject != null) {
+      return cachedObject;
+    }
+
     final looseObjectBytes = await _fetchHttpBytes(
       'objects/${objectId.hex.substring(0, 2)}/${objectId.hex.substring(2)}',
     );
     if (looseObjectBytes != null) {
-      return const GitLooseObjectCodec().decode(zlib.decode(looseObjectBytes));
+      final object = const GitLooseObjectCodec().decode(zlib.decode(
+        looseObjectBytes,
+      ));
+      _httpSmartObjectCache[objectId] = object;
+      return object;
     }
 
     final packNames = await _loadHttpPackNames();
-    if (packNames.isEmpty) {
-      return null;
-    }
+    if (packNames.isNotEmpty) {
+      final packCodec = GitPackCodec(checksumAlgorithm: objectId.algorithm);
+      final packIndexCodec =
+          GitPackIndexCodec(checksumAlgorithm: objectId.algorithm);
+      final packResolver =
+          GitPackResolver(objectIdAlgorithm: objectId.algorithm);
 
-    final packCodec = GitPackCodec(checksumAlgorithm: objectId.algorithm);
-    final packIndexCodec =
-        GitPackIndexCodec(checksumAlgorithm: objectId.algorithm);
-    final packResolver = GitPackResolver(objectIdAlgorithm: objectId.algorithm);
+      for (final packName in packNames) {
+        if (activePackNames.contains(packName)) {
+          continue;
+        }
 
-    for (final packName in packNames) {
-      if (activePackNames.contains(packName)) {
-        continue;
-      }
+        final indexBytes = await _fetchCachedHttpPackIndexBytes(packName);
+        if (indexBytes == null) {
+          continue;
+        }
+        final index = packIndexCodec.decode(indexBytes);
+        if (index.entryForObjectId(objectId) == null) {
+          continue;
+        }
 
-      final indexBytes = await _fetchCachedHttpPackIndexBytes(packName);
-      if (indexBytes == null) {
-        continue;
-      }
-      final index = packIndexCodec.decode(indexBytes);
-      if (index.entryForObjectId(objectId) == null) {
-        continue;
-      }
-
-      final packBytes = await _fetchCachedHttpPackBytes(packName);
-      if (packBytes == null) {
-        continue;
-      }
-      final pack = packCodec.decode(packBytes);
-      final resolvedEntries = await packResolver.resolve(
-        pack,
-        externalBaseResolver: (baseObjectId) => _readHttpObject(
-          baseObjectId,
-          activePackNames: {
-            ...activePackNames,
-            packName,
-          },
-        ),
-      );
-      for (final resolvedEntry in resolvedEntries) {
-        if (resolvedEntry.objectId == objectId) {
-          return resolvedEntry.object;
+        final packBytes = await _fetchCachedHttpPackBytes(packName);
+        if (packBytes == null) {
+          continue;
+        }
+        final pack = packCodec.decode(packBytes);
+        final resolvedEntries = await packResolver.resolve(
+          pack,
+          externalBaseResolver: (baseObjectId) => _readHttpObject(
+            baseObjectId,
+            activePackNames: {
+              ...activePackNames,
+              packName,
+            },
+          ),
+        );
+        for (final resolvedEntry in resolvedEntries) {
+          _httpSmartObjectCache[resolvedEntry.objectId] = resolvedEntry.object;
+          if (resolvedEntry.objectId == objectId) {
+            return resolvedEntry.object;
+          }
         }
       }
     }
 
+    final smartPackBytes = await _fetchSmartHttpPackBytes([objectId]);
+    if (smartPackBytes != null) {
+      await _cacheSmartHttpPack(smartPackBytes, algorithm: objectId.algorithm);
+      return _httpSmartObjectCache[objectId];
+    }
+
     return null;
+  }
+
+  Future<void> _cacheSmartHttpPack(
+    List<int> packBytes, {
+    required GitHashAlgorithm algorithm,
+  }) async {
+    if (packBytes.isEmpty) {
+      return;
+    }
+    final pack = GitPackCodec(checksumAlgorithm: algorithm).decode(packBytes);
+    final resolvedEntries = await GitPackResolver(
+      objectIdAlgorithm: algorithm,
+    ).resolve(
+      pack,
+      externalBaseResolver: (baseObjectId) async {
+        final cached = _httpSmartObjectCache[baseObjectId];
+        if (cached != null) {
+          return cached;
+        }
+        return _readHttpObject(
+          baseObjectId,
+          activePackNames: const <String>{},
+        );
+      },
+    );
+    for (final entry in resolvedEntries) {
+      _httpSmartObjectCache[entry.objectId] = entry.object;
+    }
+  }
+
+  Future<_GitSmartHttpAdvertisement?>
+      _loadHttpSmartUploadPackAdvertisement() async {
+    if (_didProbeHttpUploadPackAdvertisement) {
+      return _httpUploadPackAdvertisementCache;
+    }
+    _didProbeHttpUploadPackAdvertisement = true;
+    try {
+      _httpUploadPackAdvertisementCache = await _loadHttpSmartAdvertisement(
+        'git-upload-pack',
+      );
+      return _httpUploadPackAdvertisementCache;
+    } catch (_) {
+      _didProbeHttpUploadPackAdvertisement = false;
+      rethrow;
+    }
+  }
+
+  Future<_GitSmartHttpAdvertisement?> _loadHttpSmartAdvertisement(
+    String service,
+  ) async {
+    final responseBytes = await _fetchHttpBytes(
+      'info/refs?service=$service',
+    );
+    if (responseBytes == null || responseBytes.isEmpty) {
+      return null;
+    }
+
+    try {
+      var offset = 0;
+      final references = <String, GitObjectId>{};
+      GitReference? headReference;
+      var sawServiceHeader = false;
+      var firstReferenceLine = true;
+
+      while (offset + 4 <= responseBytes.length) {
+        final length = _GitPktLine.decodeLength(responseBytes, offset);
+        if (length == null) {
+          break;
+        }
+        offset += 4;
+        if (length == 0) {
+          continue;
+        }
+        final payloadLength = length - 4;
+        if (payloadLength < 0 ||
+            offset + payloadLength > responseBytes.length) {
+          break;
+        }
+        final payload = responseBytes.sublist(offset, offset + payloadLength);
+        offset += payloadLength;
+
+        final payloadText = utf8.decode(payload, allowMalformed: true);
+        if (!sawServiceHeader && payloadText == '# service=$service\n') {
+          sawServiceHeader = true;
+          continue;
+        }
+
+        final nulIndex = payload.indexOf(0);
+        final referenceText = utf8
+            .decode(
+              nulIndex == -1 ? payload : payload.sublist(0, nulIndex),
+              allowMalformed: true,
+            )
+            .trimRight();
+        if (referenceText.isEmpty) {
+          continue;
+        }
+        final separatorIndex = referenceText.indexOf(' ');
+        if (separatorIndex <= 0) {
+          continue;
+        }
+        final objectIdText = referenceText.substring(0, separatorIndex);
+        final referenceName = referenceText.substring(separatorIndex + 1);
+        if (!GitObjectId.isValidHex(objectIdText) ||
+            referenceName.endsWith('^{}')) {
+          firstReferenceLine = false;
+          continue;
+        }
+        final objectId = GitObjectId.fromHex(objectIdText);
+        references[referenceName] = objectId;
+
+        if (firstReferenceLine && nulIndex != -1) {
+          final capabilityText = utf8.decode(
+            payload.sublist(nulIndex + 1),
+            allowMalformed: true,
+          );
+          for (final capability in capabilityText.trim().split(' ')) {
+            if (capability.startsWith('symref=HEAD:')) {
+              final targetReferenceName =
+                  capability.substring('symref=HEAD:'.length).trim();
+              if (targetReferenceName.isNotEmpty) {
+                headReference = GitReference.symbolic(
+                  'HEAD',
+                  targetReferenceName,
+                );
+              }
+            }
+          }
+        }
+        firstReferenceLine = false;
+      }
+
+      if (!sawServiceHeader) {
+        return null;
+      }
+      return _GitSmartHttpAdvertisement(
+        service: service,
+        references: references,
+        headReference: headReference,
+      );
+    } on FormatException {
+      return null;
+    }
+  }
+
+  Future<List<int>?> _fetchSmartHttpPackBytes(
+    List<GitObjectId> wantObjectIds, {
+    Iterable<GitObjectId> haveObjectIds = const <GitObjectId>[],
+  }) async {
+    final advertisement = await _loadHttpSmartUploadPackAdvertisement();
+    if (advertisement == null || wantObjectIds.isEmpty) {
+      return null;
+    }
+
+    final algorithm = wantObjectIds.first.algorithm;
+    final requestBytes = <int>[];
+    for (final objectId in wantObjectIds) {
+      if (objectId.algorithm != algorithm) {
+        throw StateError(
+          'Smart HTTP pack requests require a consistent hash algorithm.',
+        );
+      }
+      requestBytes.addAll(
+        _GitPktLine.encodeText('want ${objectId.hex}\n'),
+      );
+    }
+    requestBytes.addAll(_GitPktLine.flushBytes);
+    for (final objectId in haveObjectIds) {
+      if (objectId.algorithm == algorithm) {
+        requestBytes.addAll(
+          _GitPktLine.encodeText('have ${objectId.hex}\n'),
+        );
+      }
+    }
+    requestBytes.addAll(_GitPktLine.encodeText('done\n'));
+
+    final responseBytes = await _fetchHttpBytes(
+      'git-upload-pack',
+      method: 'POST',
+      body: requestBytes,
+      extraHeaders: const {
+        'Accept': 'application/x-git-upload-pack-result',
+        'Content-Type': 'application/x-git-upload-pack-request',
+      },
+    );
+    if (responseBytes == null || responseBytes.isEmpty) {
+      return null;
+    }
+
+    final packOffset = _GitPktLine.findPackOffset(responseBytes);
+    if (packOffset == null) {
+      final packetTexts = _GitPktLine.decodePayloadTexts(responseBytes);
+      if (packetTexts.any((line) => line.startsWith('ERR '))) {
+        throw StateError(
+          packetTexts.firstWhere((line) => line.startsWith('ERR ')).trim(),
+        );
+      }
+      return null;
+    }
+    return responseBytes.sublist(packOffset);
   }
 
   Future<List<int>?> _fetchCachedHttpPackIndexBytes(String packName) async {
@@ -8461,13 +8735,35 @@ final class _GitRemoteTransport {
     return bytes;
   }
 
-  Future<List<int>?> _fetchHttpBytes(String relativePath) async {
+  Future<List<int>?> _fetchHttpBytes(
+    String relativePath, {
+    String method = 'GET',
+    List<int>? body,
+    Map<String, String> extraHeaders = const {},
+    Set<int> missingStatusCodes = const {HttpStatus.notFound},
+  }) async {
     final requestUri = httpBaseUri!.resolve(relativePath);
     final client = HttpClient();
     try {
-      final request = await client.getUrl(requestUri);
+      final request = switch (method) {
+        'GET' => await client.getUrl(requestUri),
+        'POST' => await client.postUrl(requestUri),
+        _ => throw UnsupportedError(
+            'Unsupported HTTP method for git transport: $method.',
+          ),
+      };
+      for (final header in httpHeaders.entries) {
+        request.headers.set(header.key, header.value);
+      }
+      for (final header in extraHeaders.entries) {
+        request.headers.set(header.key, header.value);
+      }
+      if (body != null) {
+        request.contentLength = body.length;
+        request.add(body);
+      }
       final response = await request.close();
-      if (response.statusCode == HttpStatus.notFound) {
+      if (missingStatusCodes.contains(response.statusCode)) {
         await response.drain<void>();
         return null;
       }
@@ -8526,4 +8822,80 @@ final class _GitPushMapping {
   final bool force;
 
   bool get isDeletion => objectId == null;
+}
+
+final class _GitSmartHttpAdvertisement {
+  const _GitSmartHttpAdvertisement({
+    required this.service,
+    required this.references,
+    this.headReference,
+  });
+
+  final String service;
+  final Map<String, GitObjectId> references;
+  final GitReference? headReference;
+}
+
+final class _GitPktLine {
+  static const List<int> flushBytes = <int>[0x30, 0x30, 0x30, 0x30];
+
+  static List<int> encodeText(String text) {
+    final payload = utf8.encode(text);
+    final length = payload.length + 4;
+    final prefix = length.toRadixString(16).padLeft(4, '0');
+    return <int>[
+      ...ascii.encode(prefix),
+      ...payload,
+    ];
+  }
+
+  static int? decodeLength(List<int> bytes, int offset) {
+    if (offset + 4 > bytes.length) {
+      return null;
+    }
+    final lengthText = ascii.decode(
+      bytes.sublist(offset, offset + 4),
+      allowInvalid: true,
+    );
+    return int.tryParse(lengthText, radix: 16);
+  }
+
+  static int? findPackOffset(List<int> bytes) {
+    for (var index = 0; index <= bytes.length - 4; index++) {
+      if (bytes[index] == 0x50 &&
+          bytes[index + 1] == 0x41 &&
+          bytes[index + 2] == 0x43 &&
+          bytes[index + 3] == 0x4b) {
+        return index;
+      }
+    }
+    return null;
+  }
+
+  static List<String> decodePayloadTexts(List<int> bytes) {
+    final lines = <String>[];
+    var offset = 0;
+    while (offset + 4 <= bytes.length) {
+      final length = decodeLength(bytes, offset);
+      if (length == null) {
+        break;
+      }
+      offset += 4;
+      if (length == 0) {
+        continue;
+      }
+      final payloadLength = length - 4;
+      if (payloadLength < 0 || offset + payloadLength > bytes.length) {
+        break;
+      }
+      lines.add(
+        utf8.decode(
+          bytes.sublist(offset, offset + payloadLength),
+          allowMalformed: true,
+        ),
+      );
+      offset += payloadLength;
+    }
+    return lines;
+  }
 }
