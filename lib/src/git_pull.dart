@@ -1,8 +1,17 @@
+import 'git_branch_tracking.dart';
 import 'git_fetch.dart';
+import 'git_merge.dart';
 import 'git_object_id.dart';
+
+enum GitPullStrategy {
+  fastForward,
+  merge,
+}
 
 enum GitPullStatus {
   updated,
+  merged,
+  conflict,
   upToDate,
   localAhead,
   divergent,
@@ -19,7 +28,10 @@ final class GitPullResult {
     required this.status,
     required this.targetObjectId,
     required this.fetchResult,
+    this.strategy = GitPullStrategy.fastForward,
     this.currentObjectId,
+    this.mergeResult,
+    this.tracking,
     this.dryRun = false,
   });
 
@@ -32,6 +44,9 @@ final class GitPullResult {
   final GitObjectId? currentObjectId;
   final GitObjectId targetObjectId;
   final GitFetchResult fetchResult;
+  final GitPullStrategy strategy;
+  final GitMergeResult? mergeResult;
+  final GitBranchTracking? tracking;
   final bool dryRun;
 
   int get objectsFetched => fetchResult.objectsFetched;

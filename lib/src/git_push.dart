@@ -1,3 +1,4 @@
+import 'git_branch_tracking.dart';
 import 'git_object_id.dart';
 
 enum GitPushReferenceStatus {
@@ -32,12 +33,14 @@ final class GitPushResult {
     required this.remoteName,
     required this.remoteUrl,
     required List<GitPushedReference> references,
+    this.tracking,
     this.dryRun = false,
   }) : references = List.unmodifiable(references);
 
   final String remoteName;
   final String remoteUrl;
   final List<GitPushedReference> references;
+  final GitBranchTracking? tracking;
   final bool dryRun;
 
   int get objectsPushed => references.fold(

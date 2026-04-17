@@ -4732,6 +4732,40 @@ void main() {
       );
     });
 
+    test('sets upstream tracking when requested during push', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      await File(p.join(localFixture.workTree.path, 'README.md')).writeAsString(
+        'push upstream\n',
+      );
+      await localRepository.add(['README.md']);
+      await localRepository.commit(
+        author: _signature(1700000000),
+        message: 'Push upstream\n',
+      );
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+
+      final result = await localRepository.push(
+        'origin',
+        setUpstream: true,
+      );
+      final tracking = await localRepository.branchTracking('main');
+
+      expect(result.tracking, isNotNull);
+      expect(result.tracking!.remoteName, 'origin');
+      expect(tracking, isNotNull);
+      expect(tracking!.mergeReferenceName, 'refs/heads/main');
+    });
+
     test('rejects non-fast-forward pushes unless forced', () async {
       final localFixture = await _createWorkTreeRepository();
       final remoteFixture = await _createBareRepository();
@@ -5098,6 +5132,71 @@ void main() {
         remoteCommitId,
       );
       expect(await localReadme.readAsString(), 'local only\n');
+    });
+
+    test('pull merges divergent histories through branch tracking', () async {
+      final sourceFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      final cloneRoot = await Directory.systemTemp.createTemp(
+        'git_core_pull_merge_fixture_',
+      );
+      addTearDown(() => sourceFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+      addTearDown(() => cloneRoot.delete(recursive: true));
+
+      final sourceRepository = sourceFixture.repository;
+      final sourceReadme =
+          File(p.join(sourceFixture.workTree.path, 'README.md'));
+
+      await sourceRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+      await sourceReadme.writeAsString('one\ntwo\nthree\n');
+      await sourceRepository.add(['README.md']);
+      await sourceRepository.commit(
+        author: _signature(1700000000),
+        message: 'Base commit\n',
+      );
+      await sourceRepository.push('origin');
+
+      final clonePath = p.join(cloneRoot.path, 'clone');
+      await GitRepository.clone(remoteFixture.directory.path, clonePath);
+      final localRepository = (await GitRepository.discover(clonePath))!;
+      final localReadme = File(p.join(clonePath, 'README.md'));
+
+      await sourceReadme.writeAsString('one\ntwo\nthree remote\n');
+      await sourceRepository.add(['README.md']);
+      final remoteCommitId = await sourceRepository.commit(
+        author: _signature(1700000100),
+        message: 'Remote commit\n',
+      );
+      await sourceRepository.push('origin');
+
+      await localReadme.writeAsString('one local\ntwo\nthree\n');
+      await localRepository.add(['README.md']);
+      final localCommitId = await localRepository.commit(
+        author: _signature(1700000200),
+        message: 'Local commit\n',
+      );
+
+      final result = await localRepository.pullCurrent(
+        strategy: GitPullStrategy.merge,
+        author: _signature(1700000300),
+      );
+
+      expect(result.status, GitPullStatus.merged);
+      expect(result.strategy, GitPullStrategy.merge);
+      expect(result.mergeResult, isNotNull);
+      expect(result.mergeResult!.status, GitMergeStatus.merged);
+      expect(result.currentObjectId, localCommitId);
+      expect(result.targetObjectId, remoteCommitId);
+      expect(
+        await File(p.join(clonePath, 'README.md')).readAsString(),
+        'one local\ntwo\nthree remote\n',
+      );
     });
 
     test('clones a filesystem remote and checks out its head branch', () async {

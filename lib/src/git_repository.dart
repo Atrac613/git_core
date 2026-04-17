@@ -1000,6 +1000,7 @@ final class GitRepository {
     Iterable<GitRefSpec>? refSpecs,
     bool dryRun = false,
     bool force = false,
+    bool setUpstream = false,
     GitCommitCodec commitCodec = const GitCommitCodec(),
     GitTreeCodec? treeCodec,
   }) async {
@@ -1108,10 +1109,32 @@ final class GitRepository {
       );
     }
 
+    GitBranchTracking? tracking;
+    if (setUpstream && !dryRun) {
+      final inferredTracking = await _inferBranchTrackingForPush(
+        remoteName: normalizedRemoteName,
+        mappings: mappings,
+      );
+      if (inferredTracking == null) {
+        throw StateError(
+          'push(..., setUpstream: true) requires exactly one branch mapping.',
+        );
+      }
+      final matchingReference = pushedReferences.singleWhere(
+        (reference) =>
+            reference.destinationReferenceName ==
+            inferredTracking.mergeReferenceName,
+      );
+      if (matchingReference.status != GitPushReferenceStatus.rejected) {
+        tracking = await setBranchTracking(inferredTracking);
+      }
+    }
+
     return GitPushResult(
       remoteName: normalizedRemoteName,
       remoteUrl: remoteTransport.remoteUrl,
       references: pushedReferences,
+      tracking: tracking,
       dryRun: dryRun,
     );
   }
@@ -1119,6 +1142,10 @@ final class GitRepository {
   Future<GitPullResult> pull(
     String remoteName, {
     bool dryRun = false,
+    GitPullStrategy strategy = GitPullStrategy.fastForward,
+    GitCommitSignature? author,
+    GitCommitSignature? committer,
+    String? message,
     GitCommitSignature? reflogActor,
     GitCommitCodec commitCodec = const GitCommitCodec(),
     GitTreeCodec? treeCodec,
@@ -1134,16 +1161,18 @@ final class GitRepository {
       throw StateError('pull(...) requires HEAD to point to a local branch.');
     }
 
-    final normalizedRemoteName = _normalizeRemoteName(remoteName);
+    final tracking = await _resolvePullTracking(
+      localReferenceName,
+      requestedRemoteName: remoteName,
+    );
+    final normalizedRemoteName = tracking.remoteName;
     final configuredRemote = await remote(normalizedRemoteName);
     if (configuredRemote == null) {
       throw StateError('Remote is not configured: $normalizedRemoteName.');
     }
 
-    final branchName = _branchShortName(localReferenceName);
-    final remoteReferenceName = 'refs/heads/$branchName';
-    final remoteTrackingReferenceName =
-        'refs/remotes/$normalizedRemoteName/$branchName';
+    final remoteReferenceName = tracking.mergeReferenceName;
+    final remoteTrackingReferenceName = tracking.remoteTrackingReferenceName;
     final fetchResult = await fetch(
       normalizedRemoteName,
       refSpecs: [
@@ -1178,7 +1207,7 @@ final class GitRepository {
           )
         : null;
 
-    late final GitPullStatus status;
+    late GitPullStatus status;
     if (fetchedReference.status == GitFetchReferenceStatus.rejected) {
       status = GitPullStatus.rejected;
     } else if (currentObjectId == targetObjectId) {
@@ -1217,12 +1246,17 @@ final class GitRepository {
                 codec: commitCodec,
                 cache: commitCache,
               );
-        status = remoteIsAncestor
-            ? GitPullStatus.localAhead
-            : GitPullStatus.divergent;
+        if (remoteIsAncestor) {
+          status = GitPullStatus.localAhead;
+        } else if (strategy == GitPullStrategy.merge && !dryRun) {
+          status = GitPullStatus.merged;
+        } else {
+          status = GitPullStatus.divergent;
+        }
       }
     }
 
+    GitMergeResult? mergeResult;
     if (status == GitPullStatus.updated && !dryRun) {
       final currentIndex = await readIndex() ??
           GitIndex(
@@ -1252,8 +1286,25 @@ final class GitRepository {
         GitReference.direct(localReferenceName, targetObjectId),
         actor: _resolveReflogActor(reflogActor),
         message: 'pull: fast-forward '
-            '$normalizedRemoteName/${_branchShortName(localReferenceName)}',
+            '$normalizedRemoteName/${_branchShortName(remoteReferenceName)}',
       );
+    } else if (status == GitPullStatus.merged && !dryRun) {
+      mergeResult = await merge(
+        remoteTrackingReferenceName,
+        author: author ?? _resolveReflogActor(reflogActor),
+        committer: committer,
+        message: message ??
+            'Merge $normalizedRemoteName/${_branchShortName(remoteReferenceName)}\n',
+        commitCodec: commitCodec,
+        treeCodec: treeCodec,
+      );
+      status = switch (mergeResult.status) {
+        GitMergeStatus.conflict => GitPullStatus.conflict,
+        GitMergeStatus.alreadyUpToDate => GitPullStatus.upToDate,
+        GitMergeStatus.fastForward ||
+        GitMergeStatus.merged =>
+          GitPullStatus.merged,
+      };
     }
 
     return GitPullResult(
@@ -1266,7 +1317,47 @@ final class GitRepository {
       currentObjectId: currentObjectId,
       targetObjectId: targetObjectId,
       fetchResult: fetchResult,
+      strategy: strategy,
+      mergeResult: mergeResult,
+      tracking: tracking.branchTracking,
       dryRun: dryRun,
+    );
+  }
+
+  Future<GitPullResult> pullCurrent({
+    bool dryRun = false,
+    GitPullStrategy strategy = GitPullStrategy.fastForward,
+    GitCommitSignature? author,
+    GitCommitSignature? committer,
+    String? message,
+    GitCommitSignature? reflogActor,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitTreeCodec? treeCodec,
+  }) async {
+    if (bare) {
+      throw StateError('Bare repositories do not have a working tree.');
+    }
+
+    final headReference = await readReference('HEAD');
+    final localReferenceName = headReference?.targetReferenceName;
+    if (localReferenceName == null ||
+        !localReferenceName.startsWith('refs/heads/')) {
+      throw StateError(
+        'pullCurrent(...) requires HEAD to point to a local branch.',
+      );
+    }
+
+    final tracking = await _resolvePullTracking(localReferenceName);
+    return pull(
+      tracking.remoteName,
+      dryRun: dryRun,
+      strategy: strategy,
+      author: author,
+      committer: committer,
+      message: message,
+      reflogActor: reflogActor,
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
     );
   }
 
@@ -6989,6 +7080,88 @@ final class GitRepository {
       referenceName: targetReferenceName,
       remoteName: normalizedTrackingRemoteName,
       mergeReferenceName: targetReferenceName,
+    );
+  }
+
+  Future<
+      ({
+        String remoteName,
+        String mergeReferenceName,
+        String remoteTrackingReferenceName,
+        GitBranchTracking? branchTracking,
+      })> _resolvePullTracking(
+    String localReferenceName, {
+    String? requestedRemoteName,
+  }) async {
+    final existingTracking = await branchTracking(localReferenceName);
+    final branchName = _branchShortName(localReferenceName);
+    final normalizedRequestedRemoteName = requestedRemoteName == null
+        ? null
+        : _normalizeRemoteName(requestedRemoteName);
+    final remoteName = normalizedRequestedRemoteName ??
+        existingTracking?.remoteName ??
+        'origin';
+    final mergeReferenceName = existingTracking != null &&
+            (normalizedRequestedRemoteName == null ||
+                existingTracking.remoteName == normalizedRequestedRemoteName)
+        ? existingTracking.mergeReferenceName
+        : 'refs/heads/$branchName';
+    final remoteTrackingReferenceName =
+        'refs/remotes/$remoteName/${_branchShortName(mergeReferenceName)}';
+    return (
+      remoteName: remoteName,
+      mergeReferenceName: mergeReferenceName,
+      remoteTrackingReferenceName: remoteTrackingReferenceName,
+      branchTracking: existingTracking != null &&
+              existingTracking.remoteName == remoteName &&
+              existingTracking.mergeReferenceName == mergeReferenceName
+          ? existingTracking
+          : GitBranchTracking(
+              branchName: branchName,
+              referenceName: localReferenceName,
+              remoteName: remoteName,
+              mergeReferenceName: mergeReferenceName,
+            ),
+    );
+  }
+
+  Future<GitBranchTracking?> _inferBranchTrackingForPush({
+    required String remoteName,
+    required List<_GitPushMapping> mappings,
+  }) async {
+    final branchMappings = [
+      for (final mapping in mappings)
+        if (!mapping.isDeletion &&
+            mapping.destinationReferenceName.startsWith('refs/heads/'))
+          mapping,
+    ];
+    if (branchMappings.length != 1) {
+      return null;
+    }
+
+    final mapping = branchMappings.single;
+    final sourceReferenceName = mapping.sourceReferenceName;
+    String? localReferenceName;
+    if (sourceReferenceName == 'HEAD') {
+      final headReference = await readReference('HEAD');
+      final headTargetReferenceName = headReference?.targetReferenceName;
+      if (headTargetReferenceName != null &&
+          headTargetReferenceName.startsWith('refs/heads/')) {
+        localReferenceName = headTargetReferenceName;
+      }
+    } else if (sourceReferenceName != null &&
+        sourceReferenceName.startsWith('refs/heads/')) {
+      localReferenceName = sourceReferenceName;
+    }
+    if (localReferenceName == null) {
+      return null;
+    }
+
+    return GitBranchTracking(
+      branchName: _branchShortName(localReferenceName),
+      referenceName: localReferenceName,
+      remoteName: remoteName,
+      mergeReferenceName: mapping.destinationReferenceName,
     );
   }
 
