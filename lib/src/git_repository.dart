@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:dartssh2/dartssh2.dart';
 import 'package:path/path.dart' as p;
 
 import 'git_apply.dart';
@@ -155,6 +157,8 @@ final class GitRepository {
     String remoteName = 'origin',
     String? branchName,
     Map<String, String> httpHeaders = const {},
+    String? sshPrivateKeyPath,
+    String? sshPassword,
     GitCommitCodec commitCodec = const GitCommitCodec(),
     GitTreeCodec? treeCodec,
   }) async {
@@ -170,6 +174,8 @@ final class GitRepository {
       basePath: Directory.current.path,
       operation: 'clone(...)',
       httpHeaders: httpHeaders,
+      sshPrivateKeyPath: sshPrivateKeyPath,
+      sshPassword: sshPassword,
     );
     final remoteHeadReference = await remoteTransport.readReference('HEAD');
     final targetReferenceName = branchName == null
@@ -188,6 +194,8 @@ final class GitRepository {
         name: normalizedRemoteName,
         url: remoteUrl.trim(),
         httpHeaders: httpHeaders,
+        sshPrivateKeyPath: sshPrivateKeyPath,
+        sshPassword: sshPassword,
       ),
     );
     final fetchResult = await repository.fetch(
@@ -663,6 +671,11 @@ final class GitRepository {
           ? null
           : remote.pushUrl!.trim(),
       httpHeaders: remote.httpHeaders,
+      sshPrivateKeyPath: remote.sshPrivateKeyPath?.trim().isEmpty ?? true
+          ? null
+          : remote.sshPrivateKeyPath!.trim(),
+      sshPassword:
+          remote.sshPassword?.isEmpty ?? true ? null : remote.sshPassword,
     );
 
     final document = await _readConfigDocument();
@@ -816,6 +829,8 @@ final class GitRepository {
       basePath: path,
       operation: 'fetch(...)',
       httpHeaders: configuredRemote.httpHeaders,
+      sshPrivateKeyPath: configuredRemote.sshPrivateKeyPath,
+      sshPassword: configuredRemote.sshPassword,
     );
     final mappings = await _expandFetchRefSpecs(
       refSpecs?.toList() ?? configuredRemote.fetchRefSpecs,
@@ -906,6 +921,8 @@ final class GitRepository {
       basePath: path,
       operation: 'push(...)',
       httpHeaders: configuredRemote.httpHeaders,
+      sshPrivateKeyPath: configuredRemote.sshPrivateKeyPath,
+      sshPassword: configuredRemote.sshPassword,
     );
     final remoteReferenceNames = await remoteTransport.listReferenceNamesUnder(
       'refs',
@@ -1062,6 +1079,8 @@ final class GitRepository {
             basePath: path,
             operation: 'pull(...)',
             httpHeaders: configuredRemote.httpHeaders,
+            sshPrivateKeyPath: configuredRemote.sshPrivateKeyPath,
+            sshPassword: configuredRemote.sshPassword,
           )
         : null;
 
@@ -3839,6 +3858,8 @@ final class GitRepository {
     final httpHeaders = <String, String>{};
     String? url;
     String? pushUrl;
+    String? sshPrivateKeyPath;
+    String? sshPassword;
 
     for (final line in section.bodyLines) {
       final keyValue = _parseConfigKeyValue(line);
@@ -3863,6 +3884,10 @@ final class GitRepository {
             continue;
           }
           httpHeaders[name] = value;
+        case 'sshprivatekeypath':
+          sshPrivateKeyPath = keyValue.value;
+        case 'sshpassword':
+          sshPassword = keyValue.value;
       }
     }
 
@@ -3879,6 +3904,8 @@ final class GitRepository {
       fetchRefSpecs: fetchRefSpecs,
       pushUrl: pushUrl,
       httpHeaders: httpHeaders,
+      sshPrivateKeyPath: sshPrivateKeyPath,
+      sshPassword: sshPassword,
     );
   }
 
@@ -3892,6 +3919,9 @@ final class GitRepository {
         if (remote.pushUrl != null) '\tpushurl = ${remote.pushUrl}',
         for (final header in remote.httpHeaders.entries)
           '\thttpHeader = ${header.key}: ${header.value}',
+        if (remote.sshPrivateKeyPath != null)
+          '\tsshPrivateKeyPath = ${remote.sshPrivateKeyPath}',
+        if (remote.sshPassword != null) '\tsshPassword = ${remote.sshPassword}',
         for (final fetchRefSpec in remote.fetchRefSpecs)
           '\tfetch = ${fetchRefSpec.storageValue}',
       ],
@@ -3945,12 +3975,16 @@ final class GitRepository {
     required String basePath,
     required String operation,
     Map<String, String> httpHeaders = const {},
+    String? sshPrivateKeyPath,
+    String? sshPassword,
   }) async {
     return _GitRemoteTransport.open(
       remoteUrl,
       basePath: basePath,
       operation: operation,
       httpHeaders: httpHeaders,
+      sshPrivateKeyPath: sshPrivateKeyPath,
+      sshPassword: sshPassword,
     );
   }
 
@@ -8096,19 +8130,30 @@ final class _GitRemoteTransport {
     required this.remoteUrl,
     required this.repository,
   })  : httpBaseUri = null,
-        httpHeaders = const <String, String>{};
+        httpHeaders = const <String, String>{},
+        sshRemote = null;
 
   _GitRemoteTransport._http({
     required this.remoteUrl,
     required this.httpBaseUri,
     required this.httpHeaders,
-  }) : repository = null;
+  })  : repository = null,
+        sshRemote = null;
+
+  _GitRemoteTransport._ssh({
+    required this.remoteUrl,
+    required this.sshRemote,
+  })  : repository = null,
+        httpBaseUri = null,
+        httpHeaders = const <String, String>{};
 
   static Future<_GitRemoteTransport> open(
     String remoteUrl, {
     required String basePath,
     required String operation,
     Map<String, String> httpHeaders = const {},
+    String? sshPrivateKeyPath,
+    String? sshPassword,
   }) async {
     final trimmedUrl = remoteUrl.trim();
     if (trimmedUrl.isEmpty) {
@@ -8129,6 +8174,18 @@ final class _GitRemoteTransport {
         remoteUrl: trimmedUrl,
         httpBaseUri: _normalizeHttpBaseUri(parsedUri),
         httpHeaders: httpHeaders,
+      );
+    }
+
+    final sshRemote = _tryParseSshRemote(
+      trimmedUrl,
+      sshPrivateKeyPath: sshPrivateKeyPath,
+      sshPassword: sshPassword,
+    );
+    if (sshRemote != null) {
+      return _GitRemoteTransport._ssh(
+        remoteUrl: trimmedUrl,
+        sshRemote: sshRemote,
       );
     }
 
@@ -8158,6 +8215,48 @@ final class _GitRemoteTransport {
     );
   }
 
+  static _GitSshRemoteConfig? _tryParseSshRemote(
+    String remoteUrl, {
+    String? sshPrivateKeyPath,
+    String? sshPassword,
+  }) {
+    final parsedUri = Uri.tryParse(remoteUrl);
+    if (parsedUri != null && parsedUri.scheme == 'ssh') {
+      final host = parsedUri.host;
+      if (host.isEmpty) {
+        return null;
+      }
+      final path = parsedUri.path.isEmpty ? '/' : parsedUri.path;
+      return _GitSshRemoteConfig(
+        host: host,
+        port: parsedUri.hasPort ? parsedUri.port : 22,
+        username: parsedUri.userInfo.isEmpty
+            ? Platform.environment['USER'] ??
+                Platform.environment['USERNAME'] ??
+                'git'
+            : parsedUri.userInfo,
+        repositoryPath: path,
+        privateKeyPath: sshPrivateKeyPath,
+        password: sshPassword,
+      );
+    }
+
+    final scpMatch = RegExp(
+      r'^([^@]+)@([^:]+):(.+)$',
+    ).firstMatch(remoteUrl);
+    if (scpMatch == null) {
+      return null;
+    }
+    return _GitSshRemoteConfig(
+      host: scpMatch.group(2)!,
+      port: 22,
+      username: scpMatch.group(1)!,
+      repositoryPath: scpMatch.group(3)!,
+      privateKeyPath: sshPrivateKeyPath,
+      password: sshPassword,
+    );
+  }
+
   static Uri _normalizeHttpBaseUri(Uri uri) {
     final sanitized = uri.replace(
       query: null,
@@ -8172,6 +8271,7 @@ final class _GitRemoteTransport {
   final GitRepository? repository;
   final Uri? httpBaseUri;
   final Map<String, String> httpHeaders;
+  final _GitSshRemoteConfig? sshRemote;
 
   final Map<String, GitObjectId> _httpReferenceObjectIdsCache = {};
   GitReference? _httpHeadReferenceCache;
@@ -8184,12 +8284,22 @@ final class _GitRemoteTransport {
   bool _didProbeHttpUploadPackAdvertisement = false;
   bool _didProbeHttpReceivePackAdvertisement = false;
   List<int>? _pendingHttpReceivePackBytes;
+  final Map<GitObjectId, GitObject> _sshSmartObjectCache = {};
+  _GitSmartHttpAdvertisement? _sshUploadPackAdvertisementCache;
+  _GitSmartHttpAdvertisement? _sshReceivePackAdvertisementCache;
+  bool _didProbeSshUploadPackAdvertisement = false;
+  bool _didProbeSshReceivePackAdvertisement = false;
+  bool _didPopulateSshReachableObjectCache = false;
+  List<int>? _pendingSshReceivePackBytes;
 
   bool get bare => repository?.bare ?? true;
 
   Future<GitReference?> readReference(String referenceName) async {
     if (repository case final repository?) {
       return repository.readReference(referenceName);
+    }
+    if (sshRemote != null) {
+      return _readSshReference(referenceName);
     }
 
     if (referenceName == 'HEAD') {
@@ -8240,6 +8350,9 @@ final class _GitRemoteTransport {
     if (repository case final repository?) {
       return repository.resolveReferenceObjectId(referenceName);
     }
+    if (sshRemote != null) {
+      return _resolveSshReferenceObjectId(referenceName);
+    }
 
     if (referenceName == 'HEAD') {
       final headReference = await readReference('HEAD');
@@ -8278,6 +8391,9 @@ final class _GitRemoteTransport {
     if (repository case final repository?) {
       return repository._listReferenceNamesUnder(baseReferenceName);
     }
+    if (sshRemote != null) {
+      return _listSshReferenceNamesUnder(baseReferenceName);
+    }
 
     final prefix = '$baseReferenceName/';
     final references = await _loadHttpReferenceObjectIds();
@@ -8300,6 +8416,13 @@ final class _GitRemoteTransport {
     if (repository case final repository?) {
       return repository.readObject(objectId);
     }
+    if (sshRemote != null) {
+      final cached = _sshSmartObjectCache[objectId];
+      if (cached != null) {
+        return cached;
+      }
+      return _readSshObject(objectId);
+    }
     final cached = _httpSmartObjectCache[objectId];
     if (cached != null) {
       return cached;
@@ -8314,6 +8437,27 @@ final class _GitRemoteTransport {
     if (repository case final repository?) {
       await repository.writeReference(reference);
       return;
+    }
+    if (sshRemote != null) {
+      if (reference.target case GitDirectReferenceTarget(:final objectId)) {
+        final previousObjectId = await resolveReferenceObjectId(reference.name);
+        await _sendSshReceivePack(
+          [
+            _GitSmartReceivePackCommand(
+              referenceName: reference.name,
+              previousObjectId: previousObjectId,
+              nextObjectId: objectId,
+            ),
+          ],
+          packBytes: _pendingSshReceivePackBytes,
+        );
+        _pendingSshReceivePackBytes = null;
+        _invalidateSshCaches();
+        return;
+      }
+      throw UnsupportedError(
+        'SSH remotes only support direct reference updates for ${reference.name}.',
+      );
     }
     if (reference.target case GitDirectReferenceTarget(:final objectId)) {
       final previousObjectId = await resolveReferenceObjectId(reference.name);
@@ -8339,6 +8483,25 @@ final class _GitRemoteTransport {
   Future<bool> deleteReference(String referenceName) async {
     if (repository case final repository?) {
       return repository.deleteReference(referenceName);
+    }
+    if (sshRemote != null) {
+      final previousObjectId = await resolveReferenceObjectId(referenceName);
+      if (previousObjectId == null) {
+        return false;
+      }
+      await _sendSshReceivePack(
+        [
+          _GitSmartReceivePackCommand(
+            referenceName: referenceName,
+            previousObjectId: previousObjectId,
+            nextObjectId: null,
+          ),
+        ],
+        packBytes: _pendingSshReceivePackBytes,
+      );
+      _pendingSshReceivePackBytes = null;
+      _invalidateSshCaches();
+      return true;
     }
     final previousObjectId = await resolveReferenceObjectId(referenceName);
     if (previousObjectId == null) {
@@ -8372,9 +8535,11 @@ final class _GitRemoteTransport {
       return const <int>[];
     }
 
-    final smartPackBytes = await _fetchSmartHttpPackBytes(objectIds);
-    if (smartPackBytes != null) {
-      return smartPackBytes;
+    if (httpBaseUri != null) {
+      final smartPackBytes = await _fetchSmartHttpPackBytes(objectIds);
+      if (smartPackBytes != null) {
+        return smartPackBytes;
+      }
     }
 
     final algorithm = objectIds.first.algorithm;
@@ -8405,6 +8570,17 @@ final class _GitRemoteTransport {
   Future<int> importPackBytes(List<int> packBytes) async {
     if (repository case final repository?) {
       return repository._importPackBytes(packBytes);
+    }
+    if (sshRemote != null) {
+      if (packBytes.isEmpty) {
+        _pendingSshReceivePackBytes = null;
+        return 0;
+      }
+      final algorithm = GitRepository._detectPackChecksumAlgorithm(packBytes);
+      final entries =
+          GitPackCodec(checksumAlgorithm: algorithm).decode(packBytes).entries;
+      _pendingSshReceivePackBytes = List<int>.unmodifiable(packBytes);
+      return entries.length;
     }
     if (packBytes.isEmpty) {
       _pendingHttpReceivePackBytes = null;
@@ -8615,6 +8791,14 @@ final class _GitRemoteTransport {
     final responseBytes = await _fetchHttpBytes(
       'info/refs?service=$service',
     );
+    return _parseSmartAdvertisementBytes(service, responseBytes);
+  }
+
+  static _GitSmartHttpAdvertisement? _parseSmartAdvertisementBytes(
+    String service,
+    List<int>? responseBytes, {
+    bool expectServiceHeader = true,
+  }) {
     if (responseBytes == null || responseBytes.isEmpty) {
       return null;
     }
@@ -8623,7 +8807,7 @@ final class _GitRemoteTransport {
       var offset = 0;
       final references = <String, GitObjectId>{};
       GitReference? headReference;
-      var sawServiceHeader = false;
+      var sawServiceHeader = !expectServiceHeader;
       var firstReferenceLine = true;
 
       while (offset + 4 <= responseBytes.length) {
@@ -8705,6 +8889,323 @@ final class _GitRemoteTransport {
     } on FormatException {
       return null;
     }
+  }
+
+  Future<GitReference?> _readSshReference(String referenceName) async {
+    if (referenceName == 'HEAD') {
+      final advertisement = await _loadSshUploadPackAdvertisement();
+      return advertisement?.headReference;
+    }
+    final objectId = await _resolveSshReferenceObjectId(referenceName);
+    if (objectId == null) {
+      return null;
+    }
+    return GitReference.direct(referenceName, objectId);
+  }
+
+  Future<GitObjectId?> _resolveSshReferenceObjectId(
+      String referenceName) async {
+    if (referenceName == 'HEAD') {
+      final headReference = await _readSshReference('HEAD');
+      if (headReference == null) {
+        return null;
+      }
+      return switch (headReference.target) {
+        GitDirectReferenceTarget(:final objectId) => objectId,
+        GitSymbolicReferenceTarget(:final referenceName) =>
+          await _resolveSshReferenceObjectId(referenceName),
+      };
+    }
+    final advertisement = await _loadSshUploadPackAdvertisement();
+    return advertisement?.references[referenceName];
+  }
+
+  Future<List<String>> _listSshReferenceNamesUnder(
+      String baseReferenceName) async {
+    final advertisement = await _loadSshUploadPackAdvertisement();
+    final prefix = '$baseReferenceName/';
+    final names = <String>[
+      for (final referenceName
+          in advertisement?.references.keys ?? const <String>[])
+        if (referenceName.startsWith(prefix)) referenceName,
+    ];
+    final headTargetReferenceName =
+        advertisement?.headReference?.targetReferenceName;
+    if (headTargetReferenceName != null &&
+        headTargetReferenceName.startsWith(prefix) &&
+        !names.contains(headTargetReferenceName)) {
+      names.add(headTargetReferenceName);
+    }
+    names.sort();
+    return names;
+  }
+
+  Future<GitObject?> _readSshObject(GitObjectId objectId) async {
+    final cached = _sshSmartObjectCache[objectId];
+    if (cached != null) {
+      return cached;
+    }
+    await _ensureSshReachableObjectCacheLoaded();
+    return _sshSmartObjectCache[objectId];
+  }
+
+  Future<void> _ensureSshReachableObjectCacheLoaded() async {
+    if (_didPopulateSshReachableObjectCache) {
+      return;
+    }
+    _didPopulateSshReachableObjectCache = true;
+    final advertisement = await _loadSshUploadPackAdvertisement();
+    final wantObjectIds = {
+      for (final objectId
+          in advertisement?.references.values ?? const <GitObjectId>[])
+        objectId,
+    }.toList();
+    if (wantObjectIds.isEmpty) {
+      return;
+    }
+    final packBytes = await _fetchSshPackBytes(wantObjectIds);
+    if (packBytes == null) {
+      return;
+    }
+    await _cacheSshPack(
+      packBytes,
+      algorithm: wantObjectIds.first.algorithm,
+    );
+  }
+
+  Future<void> _cacheSshPack(
+    List<int> packBytes, {
+    required GitHashAlgorithm algorithm,
+  }) async {
+    if (packBytes.isEmpty) {
+      return;
+    }
+    final pack = GitPackCodec(checksumAlgorithm: algorithm).decode(packBytes);
+    final resolvedEntries = await GitPackResolver(
+      objectIdAlgorithm: algorithm,
+    ).resolve(
+      pack,
+      externalBaseResolver: (baseObjectId) async {
+        final cached = _sshSmartObjectCache[baseObjectId];
+        if (cached != null) {
+          return cached;
+        }
+        return _readSshObject(baseObjectId);
+      },
+    );
+    for (final entry in resolvedEntries) {
+      _sshSmartObjectCache[entry.objectId] = entry.object;
+    }
+  }
+
+  Future<_GitSmartHttpAdvertisement?> _loadSshUploadPackAdvertisement() async {
+    if (_didProbeSshUploadPackAdvertisement) {
+      return _sshUploadPackAdvertisementCache;
+    }
+    _didProbeSshUploadPackAdvertisement = true;
+    try {
+      _sshUploadPackAdvertisementCache = _parseSmartAdvertisementBytes(
+        'git-upload-pack',
+        await _runSshService(
+          'git-upload-pack',
+          advertiseRefs: true,
+        ),
+        expectServiceHeader: false,
+      );
+      return _sshUploadPackAdvertisementCache;
+    } catch (_) {
+      _didProbeSshUploadPackAdvertisement = false;
+      rethrow;
+    }
+  }
+
+  Future<_GitSmartHttpAdvertisement?> _loadSshReceivePackAdvertisement() async {
+    if (_didProbeSshReceivePackAdvertisement) {
+      return _sshReceivePackAdvertisementCache;
+    }
+    _didProbeSshReceivePackAdvertisement = true;
+    try {
+      _sshReceivePackAdvertisementCache = _parseSmartAdvertisementBytes(
+        'git-receive-pack',
+        await _runSshService(
+          'git-receive-pack',
+          advertiseRefs: true,
+        ),
+        expectServiceHeader: false,
+      );
+      return _sshReceivePackAdvertisementCache;
+    } catch (_) {
+      _didProbeSshReceivePackAdvertisement = false;
+      rethrow;
+    }
+  }
+
+  Future<List<int>?> _fetchSshPackBytes(
+    List<GitObjectId> wantObjectIds, {
+    Iterable<GitObjectId> haveObjectIds = const <GitObjectId>[],
+  }) async {
+    final advertisement = await _loadSshUploadPackAdvertisement();
+    if (advertisement == null || wantObjectIds.isEmpty) {
+      return null;
+    }
+
+    final algorithm = wantObjectIds.first.algorithm;
+    final requestBytes = <int>[];
+    for (final objectId in wantObjectIds) {
+      if (objectId.algorithm != algorithm) {
+        throw StateError(
+          'SSH pack requests require a consistent hash algorithm.',
+        );
+      }
+      requestBytes.addAll(
+        _GitPktLine.encodeText('want ${objectId.hex}\n'),
+      );
+    }
+    requestBytes.addAll(_GitPktLine.flushBytes);
+    for (final objectId in haveObjectIds) {
+      if (objectId.algorithm == algorithm) {
+        requestBytes.addAll(
+          _GitPktLine.encodeText('have ${objectId.hex}\n'),
+        );
+      }
+    }
+    requestBytes.addAll(_GitPktLine.encodeText('done\n'));
+
+    final responseBytes = await _runSshService(
+      'git-upload-pack',
+      requestBytes: requestBytes,
+    );
+    final packOffset = _GitPktLine.findPackOffset(responseBytes);
+    if (packOffset == null) {
+      return null;
+    }
+    return responseBytes.sublist(packOffset);
+  }
+
+  Future<void> _sendSshReceivePack(
+    List<_GitSmartReceivePackCommand> commands, {
+    List<int>? packBytes,
+  }) async {
+    final advertisement = await _loadSshReceivePackAdvertisement();
+    if (advertisement == null) {
+      throw UnsupportedError(
+        'SSH remote does not advertise git-receive-pack support.',
+      );
+    }
+    if (commands.isEmpty) {
+      return;
+    }
+
+    final requestBytes = <int>[];
+    for (var index = 0; index < commands.length; index++) {
+      final command = commands[index];
+      final previousObjectIdText = command.previousObjectId?.hex ??
+          _zeroObjectIdHex(command.zeroAlgorithm);
+      final nextObjectIdText =
+          command.nextObjectId?.hex ?? _zeroObjectIdHex(command.zeroAlgorithm);
+      final line =
+          '$previousObjectIdText $nextObjectIdText ${command.referenceName}';
+      requestBytes.addAll(
+        _GitPktLine.encodeText(
+          index == 0 ? '$line\u0000report-status\n' : '$line\n',
+        ),
+      );
+    }
+    requestBytes.addAll(_GitPktLine.flushBytes);
+    if (packBytes != null && packBytes.isNotEmpty) {
+      requestBytes.addAll(packBytes);
+    }
+
+    final responseBytes = await _runSshService(
+      'git-receive-pack',
+      requestBytes: requestBytes,
+    );
+    final responseLines = _GitPktLine.decodePayloadTexts(responseBytes);
+    final unpackStatus = responseLines
+        .where((line) => line.startsWith('unpack '))
+        .map((line) => line.trim())
+        .firstWhere(
+          (_) => true,
+          orElse: () => '',
+        );
+    if (unpackStatus.isNotEmpty && unpackStatus != 'unpack ok') {
+      throw StateError('SSH push failed during unpack: $unpackStatus');
+    }
+    final rejectedLine = responseLines
+        .where((line) => line.startsWith('ng '))
+        .map((line) => line.trim())
+        .firstWhere(
+          (_) => true,
+          orElse: () => '',
+        );
+    if (rejectedLine.isNotEmpty) {
+      throw StateError('SSH push rejected: $rejectedLine');
+    }
+  }
+
+  Future<List<int>> _runSshService(
+    String service, {
+    List<int>? requestBytes,
+    bool advertiseRefs = false,
+  }) async {
+    final remote = sshRemote!;
+    final client = await _openSshClient(remote);
+    try {
+      final session = await client.execute(
+        advertiseRefs
+            ? '$service --advertise-refs ${_quoteSshArgument(remote.repositoryPath)}'
+            : '$service ${_quoteSshArgument(remote.repositoryPath)}',
+      );
+      final stdoutFuture = session.stdout.fold<List<int>>(
+        <int>[],
+        (bytes, chunk) => bytes..addAll(chunk),
+      );
+      final stderrFuture = session.stderr.fold<List<int>>(
+        <int>[],
+        (bytes, chunk) => bytes..addAll(chunk),
+      );
+      if (requestBytes != null && requestBytes.isNotEmpty) {
+        session.stdin.add(Uint8List.fromList(requestBytes));
+      }
+      await session.stdin.close();
+      await session.done;
+      final stdoutBytes = await stdoutFuture;
+      final stderrBytes = await stderrFuture;
+      if (session.exitCode != null && session.exitCode != 0) {
+        throw StateError(
+          'SSH service $service failed: ${utf8.decode(stderrBytes, allowMalformed: true).trim()}',
+        );
+      }
+      return stdoutBytes;
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<SSHClient> _openSshClient(_GitSshRemoteConfig remote) async {
+    final identities = <SSHKeyPair>[];
+    if (remote.privateKeyPath != null) {
+      identities.addAll(
+        SSHKeyPair.fromPem(
+          await File(remote.privateKeyPath!).readAsString(),
+        ),
+      );
+    }
+    return SSHClient(
+      await SSHSocket.connect(remote.host, remote.port),
+      username: remote.username,
+      identities: identities.isEmpty ? null : identities,
+      onPasswordRequest: remote.password == null ? null : () => remote.password,
+    );
+  }
+
+  void _invalidateSshCaches() {
+    _sshSmartObjectCache.clear();
+    _sshUploadPackAdvertisementCache = null;
+    _sshReceivePackAdvertisementCache = null;
+    _didProbeSshUploadPackAdvertisement = false;
+    _didProbeSshReceivePackAdvertisement = false;
+    _didPopulateSshReachableObjectCache = false;
   }
 
   Future<List<int>?> _fetchSmartHttpPackBytes(
@@ -8994,6 +9495,24 @@ final class _GitSmartReceivePackCommand {
       GitHashAlgorithm.sha1;
 }
 
+final class _GitSshRemoteConfig {
+  const _GitSshRemoteConfig({
+    required this.host,
+    required this.port,
+    required this.username,
+    required this.repositoryPath,
+    this.privateKeyPath,
+    this.password,
+  });
+
+  final String host;
+  final int port;
+  final String username;
+  final String repositoryPath;
+  final String? privateKeyPath;
+  final String? password;
+}
+
 final class _GitPktLine {
   static const List<int> flushBytes = <int>[0x30, 0x30, 0x30, 0x30];
 
@@ -9060,4 +9579,8 @@ final class _GitPktLine {
 
 String _zeroObjectIdHex(GitHashAlgorithm algorithm) {
   return '0' * algorithm.hexLength;
+}
+
+String _quoteSshArgument(String value) {
+  return "'${value.replaceAll("'", r"'\''")}'";
 }

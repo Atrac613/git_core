@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -4541,6 +4542,42 @@ void main() {
       );
     });
 
+    test('pushes to an SSH remote', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      final sshFixture = await _startLocalSshdFixture();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+      addTearDown(() => sshFixture.dispose());
+
+      final localRepository = localFixture.repository;
+      await File(p.join(localFixture.workTree.path, 'README.md')).writeAsString(
+        'ssh push\n',
+      );
+      await localRepository.add(['README.md']);
+      final commitId = await localRepository.commit(
+        author: _signature(1700000000),
+        message: 'SSH push\n',
+      );
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: sshFixture.remoteUrlForPath(remoteFixture.directory.path),
+          sshPrivateKeyPath: sshFixture.privateKeyPath,
+        ),
+      );
+
+      final result = await localRepository.push('origin');
+
+      expect(result.references.single.status, GitPushReferenceStatus.updated);
+      expect(
+        await remoteFixture.repository
+            .resolveReferenceObjectId('refs/heads/main'),
+        commitId,
+      );
+    });
+
     test('rejects non-fast-forward pushes unless forced', () async {
       final localFixture = await _createWorkTreeRepository();
       final remoteFixture = await _createBareRepository();
@@ -5092,6 +5129,56 @@ void main() {
       expect(result.objectId, commitId);
       expect(await File(p.join(clonePath, 'README.md')).readAsString(),
           'http clone\n');
+    });
+
+    test('clones an SSH remote and checks out its head branch', () async {
+      final sourceFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      final cloneRoot = await Directory.systemTemp.createTemp(
+        'git_core_ssh_clone_fixture_',
+      );
+      final sshFixture = await _startLocalSshdFixture();
+      addTearDown(() => sourceFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+      addTearDown(() => cloneRoot.delete(recursive: true));
+      addTearDown(() => sshFixture.dispose());
+
+      final sourceRepository = sourceFixture.repository;
+      final sourceReadme =
+          File(p.join(sourceFixture.workTree.path, 'README.md'));
+
+      await sourceRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+      await sourceReadme.writeAsString('ssh clone\n');
+      await sourceRepository.add(['README.md']);
+      final commitId = await sourceRepository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+      await sourceRepository.push('origin');
+
+      final clonePath = p.join(cloneRoot.path, 'clone');
+      final result = await GitRepository.clone(
+        sshFixture.remoteUrlForPath(remoteFixture.directory.path),
+        clonePath,
+        sshPrivateKeyPath: sshFixture.privateKeyPath,
+      );
+
+      expect(result.referenceName, 'refs/heads/main');
+      expect(result.objectId, commitId);
+      expect(
+        await File(p.join(clonePath, 'README.md')).readAsString(),
+        'ssh clone\n',
+      );
+      expect(
+        (await (await GitRepository.discover(clonePath))!.remote('origin'))
+            ?.sshPrivateKeyPath,
+        sshFixture.privateKeyPath,
+      );
     });
 
     test('clones a smart HTTP remote and checks out its head branch', () async {
@@ -6197,6 +6284,174 @@ final class _TestSmartReceivePackCommand {
   final String referenceName;
   final GitObjectId? previousObjectId;
   final GitObjectId? nextObjectId;
+}
+
+Future<_LocalSshdFixture> _startLocalSshdFixture() async {
+  final root = await Directory.systemTemp.createTemp(
+    'git_core_sshd_fixture_',
+  );
+  final username = Platform.environment['USER'] ??
+      (await Process.run('id', ['-un'])).stdout.toString().trim();
+  final port = await _allocateTcpPort();
+  final hostKeyPath = p.join(root.path, 'host_ed25519');
+  final clientKeyPath = p.join(root.path, 'client_ed25519');
+  final authorizedKeysPath = p.join(root.path, 'authorized_keys');
+  final pidFilePath = p.join(root.path, 'sshd.pid');
+  final configPath = p.join(root.path, 'sshd_config');
+
+  Future<void> generateKey(String outputPath) async {
+    final result = await Process.run(
+      '/usr/bin/ssh-keygen',
+      [
+        '-q',
+        '-t',
+        'ed25519',
+        '-N',
+        '',
+        '-f',
+        outputPath,
+      ],
+    );
+    if (result.exitCode != 0) {
+      throw StateError(
+        'ssh-keygen failed: ${result.stderr}',
+      );
+    }
+  }
+
+  await generateKey(hostKeyPath);
+  await generateKey(clientKeyPath);
+  await File(authorizedKeysPath).writeAsString(
+    await File('$clientKeyPath.pub').readAsString(),
+    flush: true,
+  );
+  await File(configPath).writeAsString(
+    '''
+Port $port
+ListenAddress 127.0.0.1
+HostKey $hostKeyPath
+PidFile $pidFilePath
+AuthorizedKeysFile $authorizedKeysPath
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+PubkeyAuthentication yes
+UsePAM no
+StrictModes no
+LogLevel VERBOSE
+AllowUsers $username
+''',
+    flush: true,
+  );
+
+  final process = await Process.start(
+    '/usr/sbin/sshd',
+    [
+      '-D',
+      '-e',
+      '-f',
+      configPath,
+    ],
+  );
+  final logBuffer = StringBuffer();
+  final stdoutSubscription =
+      process.stdout.transform(utf8.decoder).listen(logBuffer.write);
+  final stderrSubscription =
+      process.stderr.transform(utf8.decoder).listen(logBuffer.write);
+
+  try {
+    await _waitForTcpPort(port);
+  } catch (_) {
+    process.kill();
+    await process.exitCode;
+    await stdoutSubscription.cancel();
+    await stderrSubscription.cancel();
+    throw StateError(
+      'Failed to start local sshd:\n${logBuffer.toString()}',
+    );
+  }
+
+  return _LocalSshdFixture(
+    root: root,
+    process: process,
+    username: username,
+    port: port,
+    privateKeyPath: clientKeyPath,
+    stdoutSubscription: stdoutSubscription,
+    stderrSubscription: stderrSubscription,
+  );
+}
+
+Future<int> _allocateTcpPort() async {
+  final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+  final port = socket.port;
+  await socket.close();
+  return port;
+}
+
+Future<void> _waitForTcpPort(
+  int port, {
+  Duration timeout = const Duration(seconds: 5),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (DateTime.now().isBefore(deadline)) {
+    try {
+      final socket = await Socket.connect(
+        InternetAddress.loopbackIPv4,
+        port,
+        timeout: const Duration(milliseconds: 200),
+      );
+      await socket.close();
+      return;
+    } catch (_) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+  }
+  throw StateError('Timed out waiting for sshd on port $port.');
+}
+
+final class _LocalSshdFixture {
+  const _LocalSshdFixture({
+    required this.root,
+    required this.process,
+    required this.username,
+    required this.port,
+    required this.privateKeyPath,
+    required this.stdoutSubscription,
+    required this.stderrSubscription,
+  });
+
+  final Directory root;
+  final Process process;
+  final String username;
+  final int port;
+  final String privateKeyPath;
+  final StreamSubscription<String> stdoutSubscription;
+  final StreamSubscription<String> stderrSubscription;
+
+  String remoteUrlForPath(String remotePath) {
+    return Uri(
+      scheme: 'ssh',
+      userInfo: username,
+      host: InternetAddress.loopbackIPv4.host,
+      port: port,
+      path: remotePath,
+    ).toString();
+  }
+
+  Future<void> dispose() async {
+    process.kill();
+    await process.exitCode.timeout(
+      const Duration(seconds: 2),
+      onTimeout: () {
+        process.kill(ProcessSignal.sigkill);
+        return -1;
+      },
+    );
+    await stdoutSubscription.cancel();
+    await stderrSubscription.cancel();
+    await root.delete(recursive: true);
+  }
 }
 
 Future<({GitRepository repository, Directory workTree, File readme})>
