@@ -4074,6 +4074,51 @@ void main() {
       expect(logEntries.first.objectId, headCommitId);
     });
 
+    test('fetches larger packed histories from a smart HTTP remote', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createWorkTreeRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.workTree.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      final remoteRepository = remoteFixture.repository;
+      final remoteReadme =
+          File(p.join(remoteFixture.workTree.path, 'README.md'));
+
+      GitObjectId? headCommitId;
+      for (var index = 0; index < 12; index++) {
+        await remoteReadme.writeAsString('smart commit $index\n');
+        await remoteRepository.add(['README.md']);
+        headCommitId = await remoteRepository.commit(
+          author: _signature(1700001000 + index),
+          message: 'Smart commit $index\n',
+        );
+      }
+      await _packAllLooseObjects(remoteRepository);
+      final serverInfo = await _serveSmartHttpRepository(remoteRepository);
+      addTearDown(() => serverInfo.server.close(force: true));
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: serverInfo.baseUrl,
+        ),
+      );
+
+      final fetchResult = await localRepository.fetch('origin');
+      final logEntries = await localRepository.log(
+        'refs/remotes/origin/main',
+        maxCount: 20,
+      );
+
+      expect(
+        fetchResult.references.single.status,
+        GitFetchReferenceStatus.updated,
+      );
+      expect(logEntries, hasLength(12));
+      expect(logEntries.first.objectId, headCommitId);
+    });
+
     test('supports multiple wildcard fetch refspecs', () async {
       final localFixture = await _createWorkTreeRepository();
       final remoteFixture = await _createWorkTreeRepository();
@@ -5231,6 +5276,56 @@ void main() {
         (await (await GitRepository.discover(clonePath))!.remote('origin'))
             ?.sshPrivateKeyPath,
         sshFixture.privateKeyPath,
+      );
+    });
+
+    test('clones packed-only SSH remotes with deeper history', () async {
+      final sourceFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      final cloneRoot = await Directory.systemTemp.createTemp(
+        'git_core_ssh_clone_packed_fixture_',
+      );
+      final sshFixture = await _startLocalSshdFixture();
+      addTearDown(() => sourceFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+      addTearDown(() => cloneRoot.delete(recursive: true));
+      addTearDown(() => sshFixture.dispose());
+
+      final sourceRepository = sourceFixture.repository;
+      final sourceReadme =
+          File(p.join(sourceFixture.workTree.path, 'README.md'));
+
+      await sourceRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+      for (var index = 0; index < 12; index++) {
+        await sourceReadme.writeAsString('ssh packed $index\n');
+        await sourceRepository.add(['README.md']);
+        await sourceRepository.commit(
+          author: _signature(1700002000 + index),
+          message: 'SSH packed $index\n',
+        );
+      }
+      await sourceRepository.push('origin');
+      await _packAllLooseObjects(remoteFixture.repository);
+
+      final clonePath = p.join(cloneRoot.path, 'clone');
+      await GitRepository.clone(
+        sshFixture.remoteUrlForPath(remoteFixture.directory.path),
+        clonePath,
+        sshPrivateKeyPath: sshFixture.privateKeyPath,
+      );
+
+      final cloneRepository = (await GitRepository.discover(clonePath))!;
+      final logEntries = await cloneRepository.log('HEAD', maxCount: 20);
+
+      expect(logEntries, hasLength(12));
+      expect(
+        await File(p.join(clonePath, 'README.md')).readAsString(),
+        'ssh packed 11\n',
       );
     });
 
