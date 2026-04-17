@@ -37,6 +37,7 @@ import 'git_refspec.dart';
 import 'git_push.dart';
 import 'git_reflog.dart';
 import 'git_reflog_codec.dart';
+import 'git_recovery.dart';
 import 'git_reset.dart';
 import 'git_remote.dart';
 import 'git_remote_reference.dart';
@@ -94,6 +95,18 @@ final class GitRepository {
   String get configFilePath => p.join(commonDirectoryPath, 'config');
 
   String get worktreesDirectoryPath => p.join(commonDirectoryPath, 'worktrees');
+
+  String get origHeadFilePath => p.join(gitDirectoryPath, 'ORIG_HEAD');
+
+  String get mergeHeadFilePath => p.join(gitDirectoryPath, 'MERGE_HEAD');
+
+  String get mergeMessageFilePath => p.join(gitDirectoryPath, 'MERGE_MSG');
+
+  String get mergeStateFilePath =>
+      p.join(gitDirectoryPath, 'git_core_merge_state.json');
+
+  String get applyStateFilePath =>
+      p.join(gitDirectoryPath, 'git_core_apply_state.json');
 
   String resolveWorkTreePath(String relativePath) {
     if (bare) {
@@ -2882,6 +2895,12 @@ final class GitRepository {
     if (bare) {
       throw StateError('Bare repositories do not have a working tree.');
     }
+    if (await _readApplyOperationState() case final existingState?) {
+      throw StateError(
+        'An apply recovery is already in progress for: '
+        '${existingState.conflictPaths.join(', ')}.',
+      );
+    }
 
     final orderedEntries = entries.toList()
       ..sort((left, right) => left.path.compareTo(right.path));
@@ -2911,18 +2930,30 @@ final class GitRepository {
     );
     if (!result.success || check) {
       if (!check && recordConflictsInIndex && result.hasConflicts) {
+        final originalIndexBytes = await _readIndexFileBytesOrNull();
         final currentIndex = await readIndex() ?? const GitIndex();
         final conflictingPaths = <String>{
           for (final file in fileResults)
             if (file.status == GitApplyStatus.conflict) file.path,
         };
-        await _writeApplyConflictsToIndex(
-          [
-            for (final entry in orderedEntries)
-              if (conflictingPaths.contains(entry.path)) entry,
-          ],
-          currentIndex: currentIndex,
+        await _writeApplyOperationState(
+          _GitApplyOperationState(
+            conflictPaths: conflictingPaths.toList()..sort(),
+            originalIndexBytes: originalIndexBytes,
+          ),
         );
+        try {
+          await _writeApplyConflictsToIndex(
+            [
+              for (final entry in orderedEntries)
+                if (conflictingPaths.contains(entry.path)) entry,
+            ],
+            currentIndex: currentIndex,
+          );
+        } catch (_) {
+          await _clearApplyOperationState();
+          rethrow;
+        }
       }
       return result;
     }
@@ -2946,6 +2977,24 @@ final class GitRepository {
       check: check,
       threeWay: threeWay,
       recordConflictsInIndex: recordConflictsInIndex,
+    );
+  }
+
+  Future<GitApplyAbortResult> applyAbort() async {
+    if (bare) {
+      throw StateError('Bare repositories do not have a working tree.');
+    }
+
+    final state = await _readApplyOperationState();
+    if (state == null) {
+      throw StateError('No apply recovery is currently in progress.');
+    }
+
+    await _restoreIndexFileBytes(state.originalIndexBytes);
+    await _clearApplyOperationState();
+    return GitApplyAbortResult(
+      conflictPaths: state.conflictPaths,
+      indexRestored: true,
     );
   }
 
@@ -3157,6 +3206,12 @@ final class GitRepository {
     if (bare) {
       throw StateError('Bare repositories do not have a working tree.');
     }
+    if (await _readMergeOperationState() != null) {
+      throw StateError(
+        'A merge recovery is already in progress. '
+        'Use mergeContinue(...) or mergeAbort() first.',
+      );
+    }
 
     final incomingObjectId = await revParse(
       revision,
@@ -3301,6 +3356,7 @@ final class GitRepository {
       currentEntries,
       algorithm: currentObjectId.algorithm,
     );
+    final originalIndexBytes = await _readIndexFileBytesOrNull();
     final mergePlan = await _mergeTreeSnapshotEntries(
       baseEntries: baseEntries,
       currentEntries: currentEntries,
@@ -3338,6 +3394,17 @@ final class GitRepository {
             incomingEntry: incomingEntries[path],
           ),
       };
+      final mergeMessage = message ?? 'Merge ${revision.trim()}\n';
+      await _writeMergeOperationState(
+        _GitMergeOperationState(
+          referenceName: writableReferenceName,
+          currentObjectId: currentObjectId,
+          incomingObjectId: incomingObjectId,
+          baseObjectId: baseObjectId,
+          message: mergeMessage,
+          originalIndexBytes: originalIndexBytes,
+        ),
+      );
       final conflictedIndex = await _buildIndexWithConflictUpdates(
         currentIndex,
         algorithm: currentObjectId.algorithm,
@@ -3420,6 +3487,120 @@ final class GitRepository {
       baseObjectId: baseObjectId,
       resultObjectId: mergeCommitId,
       files: mergePlan.files,
+    );
+  }
+
+  Future<GitMergeResult> mergeContinue({
+    required GitCommitSignature author,
+    GitCommitSignature? committer,
+    String? message,
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitTreeCodec? treeCodec,
+  }) async {
+    if (bare) {
+      throw StateError('Bare repositories do not have a working tree.');
+    }
+
+    final state = await _readMergeOperationState();
+    if (state == null) {
+      throw StateError('No merge recovery is currently in progress.');
+    }
+
+    final currentIndex = await readIndex() ??
+        GitIndex(
+          checksumAlgorithm: state.currentObjectId.algorithm,
+        );
+    final checkResult = checkWriteTreeFromIndex(currentIndex);
+    if (!checkResult.canWrite) {
+      final description = checkResult.conflicts
+          .map(
+            (conflict) =>
+                '${conflict.path} (stages ${conflict.stages.join(', ')})',
+          )
+          .join(', ');
+      throw StateError(
+        'Cannot continue merge with unmerged entries: $description.',
+      );
+    }
+
+    final treeId = await writeTreeFromIndex(
+      currentIndex,
+      codec: treeCodec,
+    );
+    final mergeMessage = message ?? state.message;
+    final mergeCommitId = await writeCommitFromTree(
+      treeId,
+      author: author,
+      committer: committer,
+      message: mergeMessage,
+      parents: [
+        state.currentObjectId,
+        state.incomingObjectId,
+      ],
+      codec: commitCodec,
+    );
+    await _writeReferenceWithReflog(
+      GitReference.direct(state.referenceName, mergeCommitId),
+      actor: committer ?? author,
+      message: 'merge --continue: ${_summarizeReflogMessage(mergeMessage)}',
+    );
+    await _clearMergeOperationState();
+    return GitMergeResult(
+      status: GitMergeStatus.merged,
+      referenceName: state.referenceName,
+      currentObjectId: state.currentObjectId,
+      incomingObjectId: state.incomingObjectId,
+      baseObjectId: state.baseObjectId,
+      resultObjectId: mergeCommitId,
+    );
+  }
+
+  Future<GitMergeAbortResult> mergeAbort({
+    GitCommitCodec commitCodec = const GitCommitCodec(),
+    GitTreeCodec? treeCodec,
+  }) async {
+    if (bare) {
+      throw StateError('Bare repositories do not have a working tree.');
+    }
+
+    final state = await _readMergeOperationState();
+    if (state == null) {
+      throw StateError('No merge recovery is currently in progress.');
+    }
+
+    final originalEntries = await _readCommitTreeEntries(
+      state.currentObjectId,
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+    final incomingEntries = await _readCommitTreeEntries(
+      state.incomingObjectId,
+      commitCodec: commitCodec,
+      treeCodec: treeCodec,
+    );
+    final baseEntries = state.baseObjectId == null
+        ? const <String, _GitTreeSnapshotEntry>{}
+        : await _readCommitTreeEntries(
+            state.baseObjectId!,
+            commitCodec: commitCodec,
+            treeCodec: treeCodec,
+          );
+    final candidatePaths = <String>{
+      ...originalEntries.keys,
+      ...incomingEntries.keys,
+      ...baseEntries.keys,
+    };
+    await _restoreWorkTreePaths(
+      candidatePaths: candidatePaths,
+      sourceEntries: originalEntries,
+    );
+    await _restoreIndexFileBytes(state.originalIndexBytes);
+    await _clearMergeOperationState();
+    return GitMergeAbortResult(
+      referenceName: state.referenceName,
+      originalObjectId: state.currentObjectId,
+      incomingObjectId: state.incomingObjectId,
+      baseObjectId: state.baseObjectId,
     );
   }
 
@@ -3527,6 +3708,99 @@ final class GitRepository {
       codec.encode(entries),
       flush: true,
     );
+  }
+
+  Future<List<int>?> _readIndexFileBytesOrNull() async {
+    final indexFile = File(indexFilePath);
+    if (!await indexFile.exists()) {
+      return null;
+    }
+    return indexFile.readAsBytes();
+  }
+
+  Future<void> _restoreIndexFileBytes(List<int>? bytes) async {
+    final indexFile = File(indexFilePath);
+    if (bytes == null) {
+      if (await indexFile.exists()) {
+        await indexFile.delete();
+      }
+      return;
+    }
+    await indexFile.parent.create(recursive: true);
+    await indexFile.writeAsBytes(bytes, flush: true);
+  }
+
+  Future<void> _writeMergeOperationState(_GitMergeOperationState state) async {
+    await writeReference(
+      GitReference.direct('ORIG_HEAD', state.currentObjectId),
+    );
+    final mergeHeadFile = File(mergeHeadFilePath);
+    await mergeHeadFile.parent.create(recursive: true);
+    await mergeHeadFile.writeAsString(
+      '${state.incomingObjectId.hex}\n',
+      flush: true,
+    );
+    final mergeMessageFile = File(mergeMessageFilePath);
+    await mergeMessageFile.parent.create(recursive: true);
+    await mergeMessageFile.writeAsString(
+      state.message,
+      flush: true,
+    );
+    final stateFile = File(mergeStateFilePath);
+    await stateFile.parent.create(recursive: true);
+    await stateFile.writeAsString(
+      jsonEncode(state.toJson()),
+      flush: true,
+    );
+  }
+
+  Future<_GitMergeOperationState?> _readMergeOperationState() async {
+    final stateFile = File(mergeStateFilePath);
+    if (!await stateFile.exists()) {
+      return null;
+    }
+    final decoded =
+        jsonDecode(await stateFile.readAsString()) as Map<String, dynamic>;
+    return _GitMergeOperationState.fromJson(decoded);
+  }
+
+  Future<void> _clearMergeOperationState() async {
+    for (final path in [
+      mergeHeadFilePath,
+      mergeMessageFilePath,
+      mergeStateFilePath,
+    ]) {
+      final file = File(path);
+      if (await file.exists()) {
+        await file.delete();
+      }
+    }
+  }
+
+  Future<void> _writeApplyOperationState(_GitApplyOperationState state) async {
+    final stateFile = File(applyStateFilePath);
+    await stateFile.parent.create(recursive: true);
+    await stateFile.writeAsString(
+      jsonEncode(state.toJson()),
+      flush: true,
+    );
+  }
+
+  Future<_GitApplyOperationState?> _readApplyOperationState() async {
+    final stateFile = File(applyStateFilePath);
+    if (!await stateFile.exists()) {
+      return null;
+    }
+    final decoded =
+        jsonDecode(await stateFile.readAsString()) as Map<String, dynamic>;
+    return _GitApplyOperationState.fromJson(decoded);
+  }
+
+  Future<void> _clearApplyOperationState() async {
+    final stateFile = File(applyStateFilePath);
+    if (await stateFile.exists()) {
+      await stateFile.delete();
+    }
   }
 
   Future<void> _rewriteStashReflog(
@@ -8123,6 +8397,85 @@ final class _GitStashStackEntry {
   final GitCommitSignature actor;
   final String message;
   final String reflogMessage;
+}
+
+final class _GitMergeOperationState {
+  const _GitMergeOperationState({
+    required this.referenceName,
+    required this.currentObjectId,
+    required this.incomingObjectId,
+    required this.message,
+    this.baseObjectId,
+    this.originalIndexBytes,
+  });
+
+  factory _GitMergeOperationState.fromJson(Map<String, dynamic> json) {
+    final originalIndexBytesText = json['originalIndexBytes'] as String?;
+    return _GitMergeOperationState(
+      referenceName: json['referenceName'] as String,
+      currentObjectId: GitObjectId.fromHex(json['currentObjectId'] as String),
+      incomingObjectId: GitObjectId.fromHex(json['incomingObjectId'] as String),
+      baseObjectId: json['baseObjectId'] == null
+          ? null
+          : GitObjectId.fromHex(json['baseObjectId'] as String),
+      message: json['message'] as String,
+      originalIndexBytes: originalIndexBytesText == null
+          ? null
+          : base64.decode(originalIndexBytesText),
+    );
+  }
+
+  final String referenceName;
+  final GitObjectId currentObjectId;
+  final GitObjectId incomingObjectId;
+  final GitObjectId? baseObjectId;
+  final String message;
+  final List<int>? originalIndexBytes;
+
+  Map<String, Object?> toJson() {
+    return {
+      'referenceName': referenceName,
+      'currentObjectId': currentObjectId.hex,
+      'incomingObjectId': incomingObjectId.hex,
+      'baseObjectId': baseObjectId?.hex,
+      'message': message,
+      'originalIndexBytes': originalIndexBytes == null
+          ? null
+          : base64.encode(originalIndexBytes!),
+    };
+  }
+}
+
+final class _GitApplyOperationState {
+  const _GitApplyOperationState({
+    required this.conflictPaths,
+    this.originalIndexBytes,
+  });
+
+  factory _GitApplyOperationState.fromJson(Map<String, dynamic> json) {
+    final originalIndexBytesText = json['originalIndexBytes'] as String?;
+    return _GitApplyOperationState(
+      conflictPaths: [
+        for (final path in json['conflictPaths'] as List<dynamic>)
+          path as String,
+      ],
+      originalIndexBytes: originalIndexBytesText == null
+          ? null
+          : base64.decode(originalIndexBytesText),
+    );
+  }
+
+  final List<String> conflictPaths;
+  final List<int>? originalIndexBytes;
+
+  Map<String, Object?> toJson() {
+    return {
+      'conflictPaths': conflictPaths,
+      'originalIndexBytes': originalIndexBytes == null
+          ? null
+          : base64.encode(originalIndexBytes!),
+    };
+  }
 }
 
 final class _GitRemoteTransport {

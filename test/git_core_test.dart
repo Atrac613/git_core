@@ -2417,6 +2417,59 @@ void main() {
       expect(await notes.exists(), isFalse);
     });
 
+    test('aborts a recorded apply conflict and restores the original index',
+        () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      final notes = File(p.join(fixture.workTree.path, 'notes.txt'));
+      await readme.writeAsString('hello\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+
+      await notes.writeAsString('staged\n');
+      await repository.add(['notes.txt']);
+
+      await readme.writeAsString('hello\nworld\n');
+      final patch = await repository.diff();
+
+      await readme.writeAsString('different\n');
+      final result = await repository.apply(
+        patch,
+        recordConflictsInIndex: true,
+      );
+      final abortResult = await repository.applyAbort();
+      final lsFiles = await repository.lsFiles();
+
+      expect(result.hasConflicts, isTrue);
+      expect(abortResult.indexRestored, isTrue);
+      expect(abortResult.conflictPaths, ['README.md']);
+      expect(
+        lsFiles.where((entry) => entry.path == 'README.md').map((entry) => (
+              entry.path,
+              entry.stage,
+            )),
+        orderedEquals([
+          ('README.md', 0),
+        ]),
+      );
+      expect(
+        lsFiles.where((entry) => entry.path == 'notes.txt').map((entry) => (
+              entry.path,
+              entry.stage,
+            )),
+        orderedEquals([
+          ('notes.txt', 0),
+        ]),
+      );
+      expect(await File(repository.applyStateFilePath).exists(), isFalse);
+    });
+
     test('supports check-only patch validation', () async {
       final fixture = await _createWorkTreeRepository();
       addTearDown(() => fixture.workTree.delete(recursive: true));
@@ -5448,6 +5501,126 @@ void main() {
       expect(await repository.resolveReferenceObjectId('refs/heads/feature'),
           featureCommitId);
       expect(await readme.readAsString(), 'one\ntwo ours\nthree\n');
+    });
+
+    test('continues a conflicted merge after staging a resolution', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('one\ntwo\nthree\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Base commit\n',
+      );
+
+      await repository.checkout(
+        'feature',
+        create: true,
+        force: true,
+      );
+      await readme.writeAsString('one\ntwo incoming\nthree\n');
+      await repository.add(['README.md']);
+      final featureCommitId = await repository.commit(
+        author: _signature(1700000100),
+        message: 'Feature commit\n',
+      );
+
+      await repository.checkout('main', force: true);
+      await readme.writeAsString('one\ntwo ours\nthree\n');
+      await repository.add(['README.md']);
+      final mainCommitId = await repository.commit(
+        author: _signature(1700000200),
+        message: 'Main commit\n',
+      );
+
+      final conflictResult = await repository.merge(
+        'feature',
+        message: 'Merge feature with resolution\n',
+      );
+      await readme.writeAsString('one\ntwo resolved\nthree\n');
+      await repository.add(['README.md']);
+      final continueResult = await repository.mergeContinue(
+        author: _signature(1700000300),
+      );
+      final mergeObject =
+          await repository.show(continueResult.resultObjectId!.hex);
+      final mergeCommit = const GitCommitCodec().decode(mergeObject!.bytes);
+
+      expect(conflictResult.status, GitMergeStatus.conflict);
+      expect(continueResult.status, GitMergeStatus.merged);
+      expect(mergeCommit.parents, [mainCommitId, featureCommitId]);
+      expect(mergeCommit.message, 'Merge feature with resolution\n');
+      expect(await readme.readAsString(), 'one\ntwo resolved\nthree\n');
+      expect(
+        await repository.resolveReferenceObjectId('refs/heads/main'),
+        continueResult.resultObjectId,
+      );
+      expect(await File(repository.mergeHeadFilePath).exists(), isFalse);
+      expect(await File(repository.mergeStateFilePath).exists(), isFalse);
+    });
+
+    test('aborts a conflicted merge and restores the original tree', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final readme = File(p.join(fixture.workTree.path, 'README.md'));
+      await readme.writeAsString('one\ntwo\nthree\n');
+      await repository.add(['README.md']);
+      await repository.commit(
+        author: _signature(1700000000),
+        message: 'Base commit\n',
+      );
+
+      await repository.checkout(
+        'feature',
+        create: true,
+        force: true,
+      );
+      await readme.writeAsString('one\ntwo incoming\nthree\n');
+      await repository.add(['README.md']);
+      final featureCommitId = await repository.commit(
+        author: _signature(1700000100),
+        message: 'Feature commit\n',
+      );
+
+      await repository.checkout('main', force: true);
+      await readme.writeAsString('one\ntwo ours\nthree\n');
+      await repository.add(['README.md']);
+      final mainCommitId = await repository.commit(
+        author: _signature(1700000200),
+        message: 'Main commit\n',
+      );
+
+      final conflictResult = await repository.merge('feature');
+      final abortResult = await repository.mergeAbort();
+      final conflicts = await repository.conflicts();
+      final lsFiles = await repository.lsFiles();
+
+      expect(conflictResult.status, GitMergeStatus.conflict);
+      expect(abortResult.referenceName, 'refs/heads/main');
+      expect(abortResult.originalObjectId, mainCommitId);
+      expect(abortResult.incomingObjectId, featureCommitId);
+      expect(await readme.readAsString(), 'one\ntwo ours\nthree\n');
+      expect(conflicts, isEmpty);
+      expect(
+        lsFiles.where((entry) => entry.path == 'README.md').map((entry) => (
+              entry.path,
+              entry.stage,
+            )),
+        orderedEquals([
+          ('README.md', 0),
+        ]),
+      );
+      expect(
+        await repository.resolveReferenceObjectId('refs/heads/main'),
+        mainCommitId,
+      );
+      expect(await File(repository.mergeHeadFilePath).exists(), isFalse);
+      expect(await File(repository.mergeStateFilePath).exists(), isFalse);
     });
 
     test('merges unrelated histories when paths do not overlap', () async {

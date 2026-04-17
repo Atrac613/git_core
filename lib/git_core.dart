@@ -34,6 +34,7 @@ export 'src/git_repository.dart';
 export 'src/git_refspec.dart';
 export 'src/git_reflog.dart';
 export 'src/git_reflog_codec.dart';
+export 'src/git_recovery.dart';
 export 'src/git_reset.dart';
 export 'src/git_remote.dart';
 export 'src/git_remote_reference.dart';
