@@ -8180,7 +8180,10 @@ final class _GitRemoteTransport {
   final Map<String, List<int>> _httpPackBytesCache = {};
   final Map<GitObjectId, GitObject> _httpSmartObjectCache = {};
   _GitSmartHttpAdvertisement? _httpUploadPackAdvertisementCache;
+  _GitSmartHttpAdvertisement? _httpReceivePackAdvertisementCache;
   bool _didProbeHttpUploadPackAdvertisement = false;
+  bool _didProbeHttpReceivePackAdvertisement = false;
+  List<int>? _pendingHttpReceivePackBytes;
 
   bool get bare => repository?.bare ?? true;
 
@@ -8312,8 +8315,24 @@ final class _GitRemoteTransport {
       await repository.writeReference(reference);
       return;
     }
+    if (reference.target case GitDirectReferenceTarget(:final objectId)) {
+      final previousObjectId = await resolveReferenceObjectId(reference.name);
+      await _sendSmartHttpReceivePack(
+        [
+          _GitSmartReceivePackCommand(
+            referenceName: reference.name,
+            previousObjectId: previousObjectId,
+            nextObjectId: objectId,
+          ),
+        ],
+        packBytes: _pendingHttpReceivePackBytes,
+      );
+      _pendingHttpReceivePackBytes = null;
+      _invalidateHttpCaches();
+      return;
+    }
     throw UnsupportedError(
-      'HTTP remotes are read-only and cannot update ${reference.name}.',
+      'HTTP remotes only support direct reference updates for ${reference.name}.',
     );
   }
 
@@ -8321,9 +8340,23 @@ final class _GitRemoteTransport {
     if (repository case final repository?) {
       return repository.deleteReference(referenceName);
     }
-    throw UnsupportedError(
-      'HTTP remotes are read-only and cannot delete $referenceName.',
+    final previousObjectId = await resolveReferenceObjectId(referenceName);
+    if (previousObjectId == null) {
+      return false;
+    }
+    await _sendSmartHttpReceivePack(
+      [
+        _GitSmartReceivePackCommand(
+          referenceName: referenceName,
+          previousObjectId: previousObjectId,
+          nextObjectId: null,
+        ),
+      ],
+      packBytes: _pendingHttpReceivePackBytes,
     );
+    _pendingHttpReceivePackBytes = null;
+    _invalidateHttpCaches();
+    return true;
   }
 
   Future<List<int>> exportPackForObjectIds(
@@ -8373,9 +8406,15 @@ final class _GitRemoteTransport {
     if (repository case final repository?) {
       return repository._importPackBytes(packBytes);
     }
-    throw UnsupportedError(
-      'HTTP remotes are read-only and cannot receive pack data.',
-    );
+    if (packBytes.isEmpty) {
+      _pendingHttpReceivePackBytes = null;
+      return 0;
+    }
+    final algorithm = GitRepository._detectPackChecksumAlgorithm(packBytes);
+    final entries =
+        GitPackCodec(checksumAlgorithm: algorithm).decode(packBytes).entries;
+    _pendingHttpReceivePackBytes = List<int>.unmodifiable(packBytes);
+    return entries.length;
   }
 
   Future<Map<String, GitObjectId>> _loadHttpReferenceObjectIds() async {
@@ -8553,6 +8592,23 @@ final class _GitRemoteTransport {
     }
   }
 
+  Future<_GitSmartHttpAdvertisement?>
+      _loadHttpSmartReceivePackAdvertisement() async {
+    if (_didProbeHttpReceivePackAdvertisement) {
+      return _httpReceivePackAdvertisementCache;
+    }
+    _didProbeHttpReceivePackAdvertisement = true;
+    try {
+      _httpReceivePackAdvertisementCache = await _loadHttpSmartAdvertisement(
+        'git-receive-pack',
+      );
+      return _httpReceivePackAdvertisementCache;
+    } catch (_) {
+      _didProbeHttpReceivePackAdvertisement = false;
+      rethrow;
+    }
+  }
+
   Future<_GitSmartHttpAdvertisement?> _loadHttpSmartAdvertisement(
     String service,
   ) async {
@@ -8708,6 +8764,91 @@ final class _GitRemoteTransport {
     return responseBytes.sublist(packOffset);
   }
 
+  Future<void> _sendSmartHttpReceivePack(
+    List<_GitSmartReceivePackCommand> commands, {
+    List<int>? packBytes,
+  }) async {
+    final advertisement = await _loadHttpSmartReceivePackAdvertisement();
+    if (advertisement == null) {
+      throw UnsupportedError(
+        'HTTP remote does not advertise git-receive-pack support.',
+      );
+    }
+    if (commands.isEmpty) {
+      return;
+    }
+
+    final requestBytes = <int>[];
+    for (var index = 0; index < commands.length; index++) {
+      final command = commands[index];
+      final previousObjectIdText = command.previousObjectId?.hex ??
+          _zeroObjectIdHex(command.zeroAlgorithm);
+      final nextObjectIdText =
+          command.nextObjectId?.hex ?? _zeroObjectIdHex(command.zeroAlgorithm);
+      final line =
+          '$previousObjectIdText $nextObjectIdText ${command.referenceName}';
+      requestBytes.addAll(
+        _GitPktLine.encodeText(
+          index == 0 ? '$line\u0000report-status\n' : '$line\n',
+        ),
+      );
+    }
+    requestBytes.addAll(_GitPktLine.flushBytes);
+    if (packBytes != null && packBytes.isNotEmpty) {
+      requestBytes.addAll(packBytes);
+    }
+
+    final responseBytes = await _fetchHttpBytes(
+      'git-receive-pack',
+      method: 'POST',
+      body: requestBytes,
+      extraHeaders: const {
+        'Accept': 'application/x-git-receive-pack-result',
+        'Content-Type': 'application/x-git-receive-pack-request',
+      },
+    );
+    if (responseBytes == null) {
+      throw StateError('Smart HTTP push did not return a receive-pack result.');
+    }
+
+    final responseLines = _GitPktLine.decodePayloadTexts(responseBytes);
+    final unpackStatus = responseLines
+        .where((line) => line.startsWith('unpack '))
+        .map((line) => line.trim())
+        .firstWhere(
+          (_) => true,
+          orElse: () => '',
+        );
+    if (unpackStatus.isNotEmpty && unpackStatus != 'unpack ok') {
+      throw StateError(
+        'Smart HTTP push failed during unpack: $unpackStatus',
+      );
+    }
+    final rejectedLine = responseLines
+        .where((line) => line.startsWith('ng '))
+        .map((line) => line.trim())
+        .firstWhere(
+          (_) => true,
+          orElse: () => '',
+        );
+    if (rejectedLine.isNotEmpty) {
+      throw StateError('Smart HTTP push rejected: $rejectedLine');
+    }
+  }
+
+  void _invalidateHttpCaches() {
+    _httpReferenceObjectIdsCache.clear();
+    _httpHeadReferenceCache = null;
+    _httpPackNamesCache = null;
+    _httpPackIndexBytesCache.clear();
+    _httpPackBytesCache.clear();
+    _httpSmartObjectCache.clear();
+    _httpUploadPackAdvertisementCache = null;
+    _httpReceivePackAdvertisementCache = null;
+    _didProbeHttpUploadPackAdvertisement = false;
+    _didProbeHttpReceivePackAdvertisement = false;
+  }
+
   Future<List<int>?> _fetchCachedHttpPackIndexBytes(String packName) async {
     final cached = _httpPackIndexBytesCache[packName];
     if (cached != null) {
@@ -8836,6 +8977,23 @@ final class _GitSmartHttpAdvertisement {
   final GitReference? headReference;
 }
 
+final class _GitSmartReceivePackCommand {
+  const _GitSmartReceivePackCommand({
+    required this.referenceName,
+    required this.previousObjectId,
+    required this.nextObjectId,
+  });
+
+  final String referenceName;
+  final GitObjectId? previousObjectId;
+  final GitObjectId? nextObjectId;
+
+  GitHashAlgorithm get zeroAlgorithm =>
+      previousObjectId?.algorithm ??
+      nextObjectId?.algorithm ??
+      GitHashAlgorithm.sha1;
+}
+
 final class _GitPktLine {
   static const List<int> flushBytes = <int>[0x30, 0x30, 0x30, 0x30];
 
@@ -8898,4 +9056,8 @@ final class _GitPktLine {
     }
     return lines;
   }
+}
+
+String _zeroObjectIdHex(GitHashAlgorithm algorithm) {
+  return '0' * algorithm.hexLength;
 }

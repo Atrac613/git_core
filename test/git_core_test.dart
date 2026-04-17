@@ -4443,6 +4443,104 @@ void main() {
       );
     });
 
+    test('pushes to a smart HTTP remote', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      await File(p.join(localFixture.workTree.path, 'README.md')).writeAsString(
+        'smart push\n',
+      );
+      await localRepository.add(['README.md']);
+      final commitId = await localRepository.commit(
+        author: _signature(1700000000),
+        message: 'Smart push\n',
+      );
+      final serverInfo = await _serveSmartHttpRepository(
+        remoteFixture.repository,
+        requiredHeaders: const {
+          'Authorization': 'Bearer smart-push',
+        },
+        allowPush: true,
+      );
+      addTearDown(() => serverInfo.server.close(force: true));
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: serverInfo.baseUrl,
+          httpHeaders: const {
+            'Authorization': 'Bearer smart-push',
+          },
+        ),
+      );
+
+      final result = await localRepository.push('origin');
+
+      expect(result.references.single.status, GitPushReferenceStatus.updated);
+      expect(
+        await remoteFixture.repository
+            .resolveReferenceObjectId('refs/heads/main'),
+        commitId,
+      );
+      expect(
+        (await remoteFixture.repository.readObject(commitId))?.type,
+        GitObjectType.commit,
+      );
+    });
+
+    test('deletes remote refs through a smart HTTP push', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+
+      final localRepository = localFixture.repository;
+      await File(p.join(localFixture.workTree.path, 'README.md')).writeAsString(
+        'smart delete\n',
+      );
+      await localRepository.add(['README.md']);
+      await localRepository.commit(
+        author: _signature(1700000000),
+        message: 'Smart delete\n',
+      );
+      final headObjectId = await localRepository.revParse('HEAD');
+      await remoteFixture.repository.writeReference(
+        GitReference.direct(
+          'refs/heads/topic',
+          headObjectId!,
+        ),
+      );
+      final serverInfo = await _serveSmartHttpRepository(
+        remoteFixture.repository,
+        allowPush: true,
+      );
+      addTearDown(() => serverInfo.server.close(force: true));
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: serverInfo.baseUrl,
+        ),
+      );
+
+      final result = await localRepository.push(
+        'origin',
+        refSpecs: [
+          GitRefSpec.parse(':refs/heads/topic'),
+        ],
+      );
+
+      expect(result.references.single.status, GitPushReferenceStatus.deleted);
+      expect(
+        await remoteFixture.repository
+            .resolveReferenceObjectId('refs/heads/topic'),
+        isNull,
+      );
+    });
+
     test('rejects non-fast-forward pushes unless forced', () async {
       final localFixture = await _createWorkTreeRepository();
       final remoteFixture = await _createBareRepository();
@@ -5694,6 +5792,7 @@ Future<({HttpServer server, String baseUrl})> _serveGitDirectory(
 Future<({HttpServer server, String baseUrl})> _serveSmartHttpRepository(
   GitRepository repository, {
   Map<String, String> requiredHeaders = const {},
+  bool allowPush = false,
 }) async {
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
   server.listen((request) async {
@@ -5721,6 +5820,24 @@ Future<({HttpServer server, String baseUrl})> _serveSmartHttpRepository(
       return;
     }
 
+    if (allowPush &&
+        request.uri.path == '/info/refs' &&
+        request.uri.queryParameters['service'] == 'git-receive-pack') {
+      final bytes = await _buildSmartHttpAdvertisement(
+        repository,
+        service: 'git-receive-pack',
+      );
+      request.response.statusCode = HttpStatus.ok;
+      request.response.headers.set(
+        HttpHeaders.contentTypeHeader,
+        'application/x-git-receive-pack-advertisement',
+      );
+      request.response.contentLength = bytes.length;
+      request.response.add(bytes);
+      await request.response.close();
+      return;
+    }
+
     if (request.uri.path == '/git-upload-pack' && request.method == 'POST') {
       final body = await request.fold<List<int>>(
         <int>[],
@@ -5741,6 +5858,43 @@ Future<({HttpServer server, String baseUrl})> _serveSmartHttpRepository(
       request.response.headers.set(
         HttpHeaders.contentTypeHeader,
         'application/x-git-upload-pack-result',
+      );
+      request.response.contentLength = responseBytes.length;
+      request.response.add(responseBytes);
+      await request.response.close();
+      return;
+    }
+
+    if (allowPush &&
+        request.uri.path == '/git-receive-pack' &&
+        request.method == 'POST') {
+      final body = await request.fold<List<int>>(
+        <int>[],
+        (bytes, chunk) => bytes..addAll(chunk),
+      );
+      final parsedRequest = _parseSmartReceivePackRequest(body);
+      if (parsedRequest.packBytes.isNotEmpty) {
+        await repository.importPackBytes(parsedRequest.packBytes);
+      }
+      for (final command in parsedRequest.commands) {
+        if (command.nextObjectId == null) {
+          await repository.deleteReference(command.referenceName);
+        } else {
+          await repository.writeReference(
+            GitReference.direct(command.referenceName, command.nextObjectId!),
+          );
+        }
+      }
+      final responseBytes = <int>[
+        ..._encodePktLine('unpack ok\n'),
+        for (final command in parsedRequest.commands)
+          ..._encodePktLine('ok ${command.referenceName}\n'),
+        ..._pktFlush(),
+      ];
+      request.response.statusCode = HttpStatus.ok;
+      request.response.headers.set(
+        HttpHeaders.contentTypeHeader,
+        'application/x-git-receive-pack-result',
       );
       request.response.contentLength = responseBytes.length;
       request.response.add(responseBytes);
@@ -5895,6 +6049,56 @@ Future<List<GitReferenceInfo>> _listStoredReferences(
   return (wants: wants, haves: haves);
 }
 
+({
+  List<_TestSmartReceivePackCommand> commands,
+  List<int> packBytes,
+}) _parseSmartReceivePackRequest(List<int> bytes) {
+  final commands = <_TestSmartReceivePackCommand>[];
+  var offset = 0;
+  while (offset + 4 <= bytes.length) {
+    final length = _decodePktLineLength(bytes, offset);
+    if (length == null) {
+      break;
+    }
+    offset += 4;
+    if (length == 0) {
+      break;
+    }
+    final payloadLength = length - 4;
+    if (payloadLength < 0 || offset + payloadLength > bytes.length) {
+      break;
+    }
+    final payload = bytes.sublist(offset, offset + payloadLength);
+    offset += payloadLength;
+
+    final nulIndex = payload.indexOf(0);
+    final line = utf8
+        .decode(
+          nulIndex == -1 ? payload : payload.sublist(0, nulIndex),
+          allowMalformed: true,
+        )
+        .trimRight();
+    final parts = line.split(' ');
+    if (parts.length < 3) {
+      continue;
+    }
+    final previousObjectId = _parseObjectIdOrNull(parts[0]);
+    final nextObjectId = _parseObjectIdOrNull(parts[1]);
+    commands.add(
+      _TestSmartReceivePackCommand(
+        referenceName: parts[2],
+        previousObjectId: previousObjectId,
+        nextObjectId: nextObjectId,
+      ),
+    );
+  }
+
+  return (
+    commands: commands,
+    packBytes: offset < bytes.length ? bytes.sublist(offset) : const <int>[],
+  );
+}
+
 Future<List<GitObjectId>> _collectReachableObjectIdsFromRepository(
   GitRepository repository,
   Iterable<GitObjectId> rootObjectIds, {
@@ -5973,6 +6177,26 @@ int? _decodePktLineLength(List<int> bytes, int offset) {
     allowInvalid: true,
   );
   return int.tryParse(text, radix: 16);
+}
+
+GitObjectId? _parseObjectIdOrNull(String text) {
+  final trimmed = text.trim();
+  if (trimmed.isEmpty || RegExp(r'^0+$').hasMatch(trimmed)) {
+    return null;
+  }
+  return GitObjectId.isValidHex(trimmed) ? GitObjectId.fromHex(trimmed) : null;
+}
+
+final class _TestSmartReceivePackCommand {
+  const _TestSmartReceivePackCommand({
+    required this.referenceName,
+    required this.previousObjectId,
+    required this.nextObjectId,
+  });
+
+  final String referenceName;
+  final GitObjectId? previousObjectId;
+  final GitObjectId? nextObjectId;
 }
 
 Future<({GitRepository repository, Directory workTree, File readme})>
