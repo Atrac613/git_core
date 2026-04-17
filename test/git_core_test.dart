@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:git_core/git_core.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
@@ -3697,6 +3698,39 @@ void main() {
       expect(configContents, isNot(contains('[remote "upstream"]')));
     });
 
+    test('round-trips extended SSH remote settings in config', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final remote = await repository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: 'ssh://127.0.0.1/repo.git',
+          sshPrivateKeyPath: '/tmp/id_ed25519',
+          sshPrivateKey: 'PRIVATE KEY DATA',
+          sshPrivateKeyPassphrase: 'secret',
+          sshPassword: 'password',
+          sshKnownHostsPath: '/tmp/known_hosts',
+          sshHostKeyFingerprints: const [
+            'aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99',
+          ],
+        ),
+      );
+      final restoredRemote = await repository.remote('origin');
+
+      expect(remote.sshPrivateKeyPath, '/tmp/id_ed25519');
+      expect(restoredRemote, isNotNull);
+      expect(restoredRemote!.sshPrivateKey, 'PRIVATE KEY DATA');
+      expect(restoredRemote.sshPrivateKeyPassphrase, 'secret');
+      expect(restoredRemote.sshPassword, 'password');
+      expect(restoredRemote.sshKnownHostsPath, '/tmp/known_hosts');
+      expect(
+        restoredRemote.sshHostKeyFingerprints,
+        ['aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99'],
+      );
+    });
+
     test('preserves unrelated config sections when updating remotes', () async {
       final fixture = await _createWorkTreeRepository();
       addTearDown(() => fixture.workTree.delete(recursive: true));
@@ -4732,6 +4766,86 @@ void main() {
       );
     });
 
+    test('pushes to an SSH remote with known_hosts verification', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      final sshFixture = await _startLocalSshdFixture();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+      addTearDown(() => sshFixture.dispose());
+
+      final localRepository = localFixture.repository;
+      await File(p.join(localFixture.workTree.path, 'README.md')).writeAsString(
+        'ssh trusted push\n',
+      );
+      await localRepository.add(['README.md']);
+      final commitId = await localRepository.commit(
+        author: _signature(1700000001),
+        message: 'SSH trusted push\n',
+      );
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: sshFixture.remoteUrlForPath(remoteFixture.directory.path),
+          sshPrivateKey: await File(sshFixture.privateKeyPath).readAsString(),
+          sshKnownHostsPath: sshFixture.knownHostsPath,
+        ),
+      );
+
+      final result = await localRepository.push('origin');
+
+      expect(result.references.single.status, GitPushReferenceStatus.updated);
+      expect(
+        await remoteFixture.repository
+            .resolveReferenceObjectId('refs/heads/main'),
+        commitId,
+      );
+    });
+
+    test('rejects SSH remotes with mismatched host fingerprints', () async {
+      final localFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      final sshFixture = await _startLocalSshdFixture();
+      addTearDown(() => localFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+      addTearDown(() => sshFixture.dispose());
+
+      final localRepository = localFixture.repository;
+      await File(p.join(localFixture.workTree.path, 'README.md')).writeAsString(
+        'ssh mismatch\n',
+      );
+      await localRepository.add(['README.md']);
+      await localRepository.commit(
+        author: _signature(1700000002),
+        message: 'SSH mismatch\n',
+      );
+
+      await localRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: sshFixture.remoteUrlForPath(remoteFixture.directory.path),
+          sshPrivateKeyPath: sshFixture.privateKeyPath,
+          sshHostKeyFingerprints: const [
+            '00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00',
+          ],
+        ),
+      );
+
+      await expectLater(
+        localRepository.push('origin'),
+        throwsA(
+          predicate(
+            (error) =>
+                error.toString().contains('Hostkey verification failed') ||
+                error
+                    .toString()
+                    .contains('Connection closed before authentication'),
+          ),
+        ),
+      );
+    });
+
     test('sets upstream tracking when requested during push', () async {
       final localFixture = await _createWorkTreeRepository();
       final remoteFixture = await _createBareRepository();
@@ -5423,6 +5537,7 @@ void main() {
         sshFixture.remoteUrlForPath(remoteFixture.directory.path),
         clonePath,
         sshPrivateKeyPath: sshFixture.privateKeyPath,
+        sshKnownHostsPath: sshFixture.knownHostsPath,
       );
 
       expect(result.referenceName, 'refs/heads/main');
@@ -5435,6 +5550,57 @@ void main() {
         (await (await GitRepository.discover(clonePath))!.remote('origin'))
             ?.sshPrivateKeyPath,
         sshFixture.privateKeyPath,
+      );
+      expect(
+        (await (await GitRepository.discover(clonePath))!.remote('origin'))
+            ?.sshKnownHostsPath,
+        sshFixture.knownHostsPath,
+      );
+    });
+
+    test('clones an SSH remote with an encrypted private key', () async {
+      final sourceFixture = await _createWorkTreeRepository();
+      final remoteFixture = await _createBareRepository();
+      final cloneRoot = await Directory.systemTemp.createTemp(
+        'git_core_ssh_clone_encrypted_fixture_',
+      );
+      final sshFixture = await _startLocalSshdFixture();
+      addTearDown(() => sourceFixture.workTree.delete(recursive: true));
+      addTearDown(() => remoteFixture.directory.delete(recursive: true));
+      addTearDown(() => cloneRoot.delete(recursive: true));
+      addTearDown(() => sshFixture.dispose());
+
+      final sourceRepository = sourceFixture.repository;
+      final sourceReadme =
+          File(p.join(sourceFixture.workTree.path, 'README.md'));
+
+      await sourceRepository.setRemote(
+        GitRemote(
+          name: 'origin',
+          url: remoteFixture.directory.path,
+        ),
+      );
+      await sourceReadme.writeAsString('ssh encrypted clone\n');
+      await sourceRepository.add(['README.md']);
+      final commitId = await sourceRepository.commit(
+        author: _signature(1700000001),
+        message: 'Initial encrypted commit\n',
+      );
+      await sourceRepository.push('origin');
+
+      final clonePath = p.join(cloneRoot.path, 'clone');
+      final result = await GitRepository.clone(
+        sshFixture.remoteUrlForPath(remoteFixture.directory.path),
+        clonePath,
+        sshPrivateKeyPath: sshFixture.encryptedPrivateKeyPath,
+        sshPrivateKeyPassphrase: sshFixture.privateKeyPassphrase,
+        sshKnownHostsPath: sshFixture.knownHostsPath,
+      );
+
+      expect(result.objectId, commitId);
+      expect(
+        await File(p.join(clonePath, 'README.md')).readAsString(),
+        'ssh encrypted clone\n',
       );
     });
 
@@ -6722,9 +6888,12 @@ Future<_LocalSshdFixture> _startLocalSshdFixture() async {
   final port = await _allocateTcpPort();
   final hostKeyPath = p.join(root.path, 'host_ed25519');
   final clientKeyPath = p.join(root.path, 'client_ed25519');
+  final encryptedClientKeyPath = p.join(root.path, 'client_ed25519_encrypted');
   final authorizedKeysPath = p.join(root.path, 'authorized_keys');
+  final knownHostsPath = p.join(root.path, 'known_hosts');
   final pidFilePath = p.join(root.path, 'sshd.pid');
   final configPath = p.join(root.path, 'sshd_config');
+  const privateKeyPassphrase = 'git-core-passphrase';
 
   Future<void> generateKey(String outputPath) async {
     final result = await Process.run(
@@ -6748,8 +6917,34 @@ Future<_LocalSshdFixture> _startLocalSshdFixture() async {
 
   await generateKey(hostKeyPath);
   await generateKey(clientKeyPath);
+  await File(clientKeyPath).copy(encryptedClientKeyPath);
+  await File('$clientKeyPath.pub').copy('$encryptedClientKeyPath.pub');
+  final encryptResult = await Process.run(
+    '/usr/bin/ssh-keygen',
+    [
+      '-p',
+      '-q',
+      '-P',
+      '',
+      '-N',
+      privateKeyPassphrase,
+      '-f',
+      encryptedClientKeyPath,
+    ],
+  );
+  if (encryptResult.exitCode != 0) {
+    throw StateError(
+      'ssh-keygen -p failed: ${encryptResult.stderr}',
+    );
+  }
   await File(authorizedKeysPath).writeAsString(
     await File('$clientKeyPath.pub').readAsString(),
+    flush: true,
+  );
+  final hostPublicKeyLine = await File('$hostKeyPath.pub').readAsString();
+  final hostPublicKeyParts = hostPublicKeyLine.trim().split(RegExp(r'\s+'));
+  await File(knownHostsPath).writeAsString(
+    '[127.0.0.1]:$port ${hostPublicKeyParts[0]} ${hostPublicKeyParts[1]}\n',
     flush: true,
   );
   await File(configPath).writeAsString(
@@ -6804,6 +6999,10 @@ AllowUsers $username
     username: username,
     port: port,
     privateKeyPath: clientKeyPath,
+    encryptedPrivateKeyPath: encryptedClientKeyPath,
+    privateKeyPassphrase: privateKeyPassphrase,
+    knownHostsPath: knownHostsPath,
+    hostKeyFingerprint: _sshPublicKeyLineMd5Fingerprint(hostPublicKeyLine),
     stdoutSubscription: stdoutSubscription,
     stderrSubscription: stderrSubscription,
   );
@@ -6844,6 +7043,10 @@ final class _LocalSshdFixture {
     required this.username,
     required this.port,
     required this.privateKeyPath,
+    required this.encryptedPrivateKeyPath,
+    required this.privateKeyPassphrase,
+    required this.knownHostsPath,
+    required this.hostKeyFingerprint,
     required this.stdoutSubscription,
     required this.stderrSubscription,
   });
@@ -6853,6 +7056,10 @@ final class _LocalSshdFixture {
   final String username;
   final int port;
   final String privateKeyPath;
+  final String encryptedPrivateKeyPath;
+  final String privateKeyPassphrase;
+  final String knownHostsPath;
+  final String hostKeyFingerprint;
   final StreamSubscription<String> stdoutSubscription;
   final StreamSubscription<String> stderrSubscription;
 
@@ -6879,6 +7086,21 @@ final class _LocalSshdFixture {
     await stderrSubscription.cancel();
     await root.delete(recursive: true);
   }
+}
+
+String _sshPublicKeyLineMd5Fingerprint(String publicKeyLine) {
+  final parts = publicKeyLine.trim().split(RegExp(r'\s+'));
+  if (parts.length < 2) {
+    throw ArgumentError.value(
+      publicKeyLine,
+      'publicKeyLine',
+      'Expected an OpenSSH public key line.',
+    );
+  }
+  final digest = crypto.md5.convert(base64.decode(parts[1]));
+  return digest.bytes
+      .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+      .join(':');
 }
 
 Future<({GitRepository repository, Directory workTree, File readme})>

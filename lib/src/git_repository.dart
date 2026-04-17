@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:dartssh2/dartssh2.dart';
 import 'package:path/path.dart' as p;
 
@@ -172,7 +173,11 @@ final class GitRepository {
     String? branchName,
     Map<String, String> httpHeaders = const {},
     String? sshPrivateKeyPath,
+    String? sshPrivateKey,
+    String? sshPrivateKeyPassphrase,
     String? sshPassword,
+    String? sshKnownHostsPath,
+    Iterable<String> sshHostKeyFingerprints = const <String>[],
     GitCommitCodec commitCodec = const GitCommitCodec(),
     GitTreeCodec? treeCodec,
   }) async {
@@ -189,7 +194,11 @@ final class GitRepository {
       operation: 'clone(...)',
       httpHeaders: httpHeaders,
       sshPrivateKeyPath: sshPrivateKeyPath,
+      sshPrivateKey: sshPrivateKey,
+      sshPrivateKeyPassphrase: sshPrivateKeyPassphrase,
       sshPassword: sshPassword,
+      sshKnownHostsPath: sshKnownHostsPath,
+      sshHostKeyFingerprints: sshHostKeyFingerprints,
     );
     final remoteHeadReference = await remoteTransport.readReference('HEAD');
     final targetReferenceName = branchName == null
@@ -209,7 +218,11 @@ final class GitRepository {
         url: remoteUrl.trim(),
         httpHeaders: httpHeaders,
         sshPrivateKeyPath: sshPrivateKeyPath,
+        sshPrivateKey: sshPrivateKey,
+        sshPrivateKeyPassphrase: sshPrivateKeyPassphrase,
         sshPassword: sshPassword,
+        sshKnownHostsPath: sshKnownHostsPath,
+        sshHostKeyFingerprints: sshHostKeyFingerprints.toList(),
       ),
     );
     final fetchResult = await repository.fetch(
@@ -690,8 +703,21 @@ final class GitRepository {
       sshPrivateKeyPath: remote.sshPrivateKeyPath?.trim().isEmpty ?? true
           ? null
           : remote.sshPrivateKeyPath!.trim(),
+      sshPrivateKey: remote.sshPrivateKey?.trim().isEmpty ?? true
+          ? null
+          : remote.sshPrivateKey,
+      sshPrivateKeyPassphrase: remote.sshPrivateKeyPassphrase?.isEmpty ?? true
+          ? null
+          : remote.sshPrivateKeyPassphrase,
       sshPassword:
           remote.sshPassword?.isEmpty ?? true ? null : remote.sshPassword,
+      sshKnownHostsPath: remote.sshKnownHostsPath?.trim().isEmpty ?? true
+          ? null
+          : remote.sshKnownHostsPath!.trim(),
+      sshHostKeyFingerprints: [
+        for (final fingerprint in remote.sshHostKeyFingerprints)
+          if (fingerprint.trim().isNotEmpty) fingerprint.trim()
+      ],
     );
 
     final document = await _readConfigDocument();
@@ -924,7 +950,11 @@ final class GitRepository {
       operation: 'fetch(...)',
       httpHeaders: configuredRemote.httpHeaders,
       sshPrivateKeyPath: configuredRemote.sshPrivateKeyPath,
+      sshPrivateKey: configuredRemote.sshPrivateKey,
+      sshPrivateKeyPassphrase: configuredRemote.sshPrivateKeyPassphrase,
       sshPassword: configuredRemote.sshPassword,
+      sshKnownHostsPath: configuredRemote.sshKnownHostsPath,
+      sshHostKeyFingerprints: configuredRemote.sshHostKeyFingerprints,
     );
     final mappings = await _expandFetchRefSpecs(
       refSpecs?.toList() ?? configuredRemote.fetchRefSpecs,
@@ -1017,7 +1047,11 @@ final class GitRepository {
       operation: 'push(...)',
       httpHeaders: configuredRemote.httpHeaders,
       sshPrivateKeyPath: configuredRemote.sshPrivateKeyPath,
+      sshPrivateKey: configuredRemote.sshPrivateKey,
+      sshPrivateKeyPassphrase: configuredRemote.sshPrivateKeyPassphrase,
       sshPassword: configuredRemote.sshPassword,
+      sshKnownHostsPath: configuredRemote.sshKnownHostsPath,
+      sshHostKeyFingerprints: configuredRemote.sshHostKeyFingerprints,
     );
     final remoteReferenceNames = await remoteTransport.listReferenceNamesUnder(
       'refs',
@@ -1203,7 +1237,11 @@ final class GitRepository {
             operation: 'pull(...)',
             httpHeaders: configuredRemote.httpHeaders,
             sshPrivateKeyPath: configuredRemote.sshPrivateKeyPath,
+            sshPrivateKey: configuredRemote.sshPrivateKey,
+            sshPrivateKeyPassphrase: configuredRemote.sshPrivateKeyPassphrase,
             sshPassword: configuredRemote.sshPassword,
+            sshKnownHostsPath: configuredRemote.sshKnownHostsPath,
+            sshHostKeyFingerprints: configuredRemote.sshHostKeyFingerprints,
           )
         : null;
 
@@ -4365,10 +4403,14 @@ final class GitRepository {
   static GitRemote _remoteFromConfigSection(_GitConfigSection section) {
     final fetchRefSpecs = <GitRefSpec>[];
     final httpHeaders = <String, String>{};
+    final sshHostKeyFingerprints = <String>[];
     String? url;
     String? pushUrl;
     String? sshPrivateKeyPath;
+    String? sshPrivateKey;
+    String? sshPrivateKeyPassphrase;
     String? sshPassword;
+    String? sshKnownHostsPath;
 
     for (final line in section.bodyLines) {
       final keyValue = _parseConfigKeyValue(line);
@@ -4395,8 +4437,18 @@ final class GitRepository {
           httpHeaders[name] = value;
         case 'sshprivatekeypath':
           sshPrivateKeyPath = keyValue.value;
+        case 'sshprivatekey':
+          sshPrivateKey = keyValue.value;
+        case 'sshprivatekeybase64':
+          sshPrivateKey = utf8.decode(base64.decode(keyValue.value));
+        case 'sshprivatekeypassphrase':
+          sshPrivateKeyPassphrase = keyValue.value;
         case 'sshpassword':
           sshPassword = keyValue.value;
+        case 'sshknownhostspath':
+          sshKnownHostsPath = keyValue.value;
+        case 'sshhostkeyfingerprint':
+          sshHostKeyFingerprints.add(keyValue.value);
       }
     }
 
@@ -4414,7 +4466,11 @@ final class GitRepository {
       pushUrl: pushUrl,
       httpHeaders: httpHeaders,
       sshPrivateKeyPath: sshPrivateKeyPath,
+      sshPrivateKey: sshPrivateKey,
+      sshPrivateKeyPassphrase: sshPrivateKeyPassphrase,
       sshPassword: sshPassword,
+      sshKnownHostsPath: sshKnownHostsPath,
+      sshHostKeyFingerprints: sshHostKeyFingerprints,
     );
   }
 
@@ -4430,7 +4486,15 @@ final class GitRepository {
           '\thttpHeader = ${header.key}: ${header.value}',
         if (remote.sshPrivateKeyPath != null)
           '\tsshPrivateKeyPath = ${remote.sshPrivateKeyPath}',
+        if (remote.sshPrivateKey != null)
+          '\tsshPrivateKeyBase64 = ${base64.encode(utf8.encode(remote.sshPrivateKey!))}',
+        if (remote.sshPrivateKeyPassphrase != null)
+          '\tsshPrivateKeyPassphrase = ${remote.sshPrivateKeyPassphrase}',
         if (remote.sshPassword != null) '\tsshPassword = ${remote.sshPassword}',
+        if (remote.sshKnownHostsPath != null)
+          '\tsshKnownHostsPath = ${remote.sshKnownHostsPath}',
+        for (final fingerprint in remote.sshHostKeyFingerprints)
+          '\tsshHostKeyFingerprint = $fingerprint',
         for (final fetchRefSpec in remote.fetchRefSpecs)
           '\tfetch = ${fetchRefSpec.storageValue}',
       ],
@@ -4499,7 +4563,11 @@ final class GitRepository {
     required String operation,
     Map<String, String> httpHeaders = const {},
     String? sshPrivateKeyPath,
+    String? sshPrivateKey,
+    String? sshPrivateKeyPassphrase,
     String? sshPassword,
+    String? sshKnownHostsPath,
+    Iterable<String> sshHostKeyFingerprints = const <String>[],
   }) async {
     return _GitRemoteTransport.open(
       remoteUrl,
@@ -4507,7 +4575,11 @@ final class GitRepository {
       operation: operation,
       httpHeaders: httpHeaders,
       sshPrivateKeyPath: sshPrivateKeyPath,
+      sshPrivateKey: sshPrivateKey,
+      sshPrivateKeyPassphrase: sshPrivateKeyPassphrase,
       sshPassword: sshPassword,
+      sshKnownHostsPath: sshKnownHostsPath,
+      sshHostKeyFingerprints: sshHostKeyFingerprints,
     );
   }
 
@@ -8877,7 +8949,11 @@ final class _GitRemoteTransport {
     required String operation,
     Map<String, String> httpHeaders = const {},
     String? sshPrivateKeyPath,
+    String? sshPrivateKey,
+    String? sshPrivateKeyPassphrase,
     String? sshPassword,
+    String? sshKnownHostsPath,
+    Iterable<String> sshHostKeyFingerprints = const <String>[],
   }) async {
     final trimmedUrl = remoteUrl.trim();
     if (trimmedUrl.isEmpty) {
@@ -8904,7 +8980,11 @@ final class _GitRemoteTransport {
     final sshRemote = _tryParseSshRemote(
       trimmedUrl,
       sshPrivateKeyPath: sshPrivateKeyPath,
+      sshPrivateKey: sshPrivateKey,
+      sshPrivateKeyPassphrase: sshPrivateKeyPassphrase,
       sshPassword: sshPassword,
+      sshKnownHostsPath: sshKnownHostsPath,
+      sshHostKeyFingerprints: sshHostKeyFingerprints,
     );
     if (sshRemote != null) {
       return _GitRemoteTransport._ssh(
@@ -8942,7 +9022,11 @@ final class _GitRemoteTransport {
   static _GitSshRemoteConfig? _tryParseSshRemote(
     String remoteUrl, {
     String? sshPrivateKeyPath,
+    String? sshPrivateKey,
+    String? sshPrivateKeyPassphrase,
     String? sshPassword,
+    String? sshKnownHostsPath,
+    Iterable<String> sshHostKeyFingerprints = const <String>[],
   }) {
     final parsedUri = Uri.tryParse(remoteUrl);
     if (parsedUri != null && parsedUri.scheme == 'ssh') {
@@ -8961,7 +9045,11 @@ final class _GitRemoteTransport {
             : parsedUri.userInfo,
         repositoryPath: path,
         privateKeyPath: sshPrivateKeyPath,
+        privateKey: sshPrivateKey,
+        privateKeyPassphrase: sshPrivateKeyPassphrase,
         password: sshPassword,
+        knownHostsPath: sshKnownHostsPath,
+        hostKeyFingerprints: sshHostKeyFingerprints.toList(),
       );
     }
 
@@ -8977,7 +9065,11 @@ final class _GitRemoteTransport {
       username: scpMatch.group(1)!,
       repositoryPath: scpMatch.group(3)!,
       privateKeyPath: sshPrivateKeyPath,
+      privateKey: sshPrivateKey,
+      privateKeyPassphrase: sshPrivateKeyPassphrase,
       password: sshPassword,
+      knownHostsPath: sshKnownHostsPath,
+      hostKeyFingerprints: sshHostKeyFingerprints.toList(),
     );
   }
 
@@ -9908,19 +10000,152 @@ final class _GitRemoteTransport {
 
   Future<SSHClient> _openSshClient(_GitSshRemoteConfig remote) async {
     final identities = <SSHKeyPair>[];
+    if (remote.privateKey != null) {
+      identities.addAll(
+        SSHKeyPair.fromPem(
+          remote.privateKey!,
+          remote.privateKeyPassphrase,
+        ),
+      );
+    }
     if (remote.privateKeyPath != null) {
       identities.addAll(
         SSHKeyPair.fromPem(
           await File(remote.privateKeyPath!).readAsString(),
+          remote.privateKeyPassphrase,
         ),
       );
     }
+    final expectedHostFingerprints =
+        await _loadExpectedSshHostFingerprints(remote);
     return SSHClient(
       await SSHSocket.connect(remote.host, remote.port),
       username: remote.username,
       identities: identities.isEmpty ? null : identities,
+      onVerifyHostKey: expectedHostFingerprints.isEmpty
+          ? null
+          : (type, fingerprint) => expectedHostFingerprints.contains(
+                _formatSshFingerprint(fingerprint),
+              ),
       onPasswordRequest: remote.password == null ? null : () => remote.password,
     );
+  }
+
+  Future<Set<String>> _loadExpectedSshHostFingerprints(
+    _GitSshRemoteConfig remote,
+  ) async {
+    final fingerprints = <String>{
+      for (final fingerprint in remote.hostKeyFingerprints)
+        if (_normalizeSshFingerprint(fingerprint) case final normalized?)
+          normalized,
+    };
+    final knownHostsPath = remote.knownHostsPath;
+    if (knownHostsPath != null) {
+      fingerprints.addAll(
+        await _loadKnownHostsFingerprints(
+          knownHostsPath,
+          host: remote.host,
+          port: remote.port,
+        ),
+      );
+    }
+    return fingerprints;
+  }
+
+  Future<Set<String>> _loadKnownHostsFingerprints(
+    String knownHostsPath, {
+    required String host,
+    required int port,
+  }) async {
+    final file = File(knownHostsPath);
+    if (!await file.exists()) {
+      throw StateError('Known hosts file does not exist: $knownHostsPath.');
+    }
+
+    final fingerprints = <String>{};
+    for (final rawLine in await file.readAsLines()) {
+      final trimmedLine = rawLine.trim();
+      if (trimmedLine.isEmpty || trimmedLine.startsWith('#')) {
+        continue;
+      }
+
+      final tokens = trimmedLine.split(RegExp(r'\s+'));
+      if (tokens.length < 3) {
+        continue;
+      }
+
+      var offset = 0;
+      if (tokens.first.startsWith('@')) {
+        offset = 1;
+      }
+      if (tokens.length - offset < 3) {
+        continue;
+      }
+
+      final hostPatterns = tokens[offset];
+      final keyBlobBase64 = tokens[offset + 2];
+      final matchesHost = hostPatterns
+          .split(',')
+          .where((pattern) => pattern.isNotEmpty && !pattern.startsWith('!'))
+          .any((pattern) => _sshKnownHostPatternMatches(pattern, host, port));
+      if (!matchesHost) {
+        continue;
+      }
+
+      try {
+        fingerprints.add(
+          _formatSshFingerprint(
+            Uint8List.fromList(
+              crypto.md5.convert(base64.decode(keyBlobBase64)).bytes,
+            ),
+          ),
+        );
+      } on FormatException {
+        continue;
+      }
+    }
+    return fingerprints;
+  }
+
+  static bool _sshKnownHostPatternMatches(
+      String pattern, String host, int port) {
+    if (pattern.startsWith('|')) {
+      return false;
+    }
+    final portMatch = RegExp(r'^\[(.+)\]:(\d+)$').firstMatch(pattern);
+    if (portMatch != null) {
+      return portMatch.group(1) == host &&
+          int.tryParse(portMatch.group(2)!) == port;
+    }
+    return pattern == host;
+  }
+
+  static String? _normalizeSshFingerprint(String fingerprint) {
+    var normalized = fingerprint.trim().toLowerCase();
+    if (normalized.isEmpty) {
+      return null;
+    }
+    if (normalized.startsWith('md5:')) {
+      normalized = normalized.substring(4);
+    }
+    normalized = normalized.replaceAll('-', ':');
+    if (RegExp(r'^[0-9a-f]{32}$').hasMatch(normalized)) {
+      final parts = <String>[];
+      for (var index = 0; index < normalized.length; index += 2) {
+        parts.add(normalized.substring(index, index + 2));
+      }
+      return parts.join(':');
+    }
+    if (RegExp(r'^(?:[0-9a-f]{2}:){15}[0-9a-f]{2}$').hasMatch(normalized)) {
+      return normalized;
+    }
+    return null;
+  }
+
+  static String _formatSshFingerprint(Uint8List fingerprint) {
+    return fingerprint
+        .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+        .join(':');
   }
 
   void _invalidateSshCaches() {
@@ -10226,7 +10451,11 @@ final class _GitSshRemoteConfig {
     required this.username,
     required this.repositoryPath,
     this.privateKeyPath,
+    this.privateKey,
+    this.privateKeyPassphrase,
     this.password,
+    this.knownHostsPath,
+    this.hostKeyFingerprints = const <String>[],
   });
 
   final String host;
@@ -10234,7 +10463,11 @@ final class _GitSshRemoteConfig {
   final String username;
   final String repositoryPath;
   final String? privateKeyPath;
+  final String? privateKey;
+  final String? privateKeyPassphrase;
   final String? password;
+  final String? knownHostsPath;
+  final List<String> hostKeyFingerprints;
 }
 
 final class _GitPktLine {
