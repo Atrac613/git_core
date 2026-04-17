@@ -1,5 +1,6 @@
 export 'src/git_apply.dart';
 export 'src/git_branch.dart';
+export 'src/git_branch_tracking.dart';
 export 'src/git_clone.dart';
 export 'src/git_commit.dart';
 export 'src/git_commit_codec.dart';

@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 
 import 'git_apply.dart';
 import 'git_branch.dart';
+import 'git_branch_tracking.dart';
 import 'git_hash_algorithm.dart';
 import 'git_clone.dart';
 import 'git_commit.dart';
@@ -232,6 +233,8 @@ final class GitRepository {
       branchShortName,
       create: true,
       startPoint: trackingReferenceName,
+      track: true,
+      trackingRemoteName: normalizedRemoteName,
       force: true,
       commitCodec: commitCodec,
       treeCodec: treeCodec,
@@ -725,6 +728,84 @@ final class GitRepository {
       for (final section in document.sections)
         if (!(_isRemoteConfigSection(section) &&
             section.subsection == normalizedName))
+          section,
+    ];
+    if (updatedSections.length == document.sections.length) {
+      return false;
+    }
+
+    await _writeConfigDocument(
+      _GitConfigDocument(
+        preamble: document.preamble,
+        sections: updatedSections,
+      ),
+    );
+    return true;
+  }
+
+  Future<GitBranchTracking?> branchTracking(String branchName) async {
+    final referenceName = _normalizeBranchReferenceName(branchName);
+    final document = await _readConfigDocument();
+    for (final section in document.sections) {
+      if (_isBranchConfigSection(section) &&
+          section.subsection == _branchShortName(referenceName)) {
+        return _branchTrackingFromConfigSection(section);
+      }
+    }
+    return null;
+  }
+
+  Future<GitBranchTracking> setBranchTracking(
+    GitBranchTracking tracking,
+  ) async {
+    final referenceName = _normalizeBranchReferenceName(tracking.branchName);
+    final normalizedRemoteName = _normalizeRemoteName(tracking.remoteName);
+    final normalizedMergeReferenceName =
+        tracking.mergeReferenceName.trim().startsWith('refs/')
+            ? tracking.mergeReferenceName.trim()
+            : _normalizeBranchReferenceName(tracking.mergeReferenceName);
+    final normalizedTracking = GitBranchTracking(
+      branchName: _branchShortName(referenceName),
+      referenceName: referenceName,
+      remoteName: normalizedRemoteName,
+      mergeReferenceName: normalizedMergeReferenceName,
+    );
+
+    final document = await _readConfigDocument();
+    final updatedSections = <_GitConfigSection>[];
+    var replaced = false;
+    for (final section in document.sections) {
+      if (_isBranchConfigSection(section) &&
+          section.subsection == normalizedTracking.branchName) {
+        if (!replaced) {
+          updatedSections.add(_buildBranchConfigSection(normalizedTracking));
+          replaced = true;
+        }
+      } else {
+        updatedSections.add(section);
+      }
+    }
+    if (!replaced) {
+      updatedSections.add(_buildBranchConfigSection(normalizedTracking));
+    }
+
+    await _writeConfigDocument(
+      _GitConfigDocument(
+        preamble: document.preamble,
+        sections: updatedSections,
+      ),
+    );
+    return normalizedTracking;
+  }
+
+  Future<bool> deleteBranchTracking(String branchName) async {
+    final normalizedBranchName =
+        _branchShortName(_normalizeBranchReferenceName(branchName));
+    final document = await _readConfigDocument();
+    final updatedSections = [
+      for (final section in document.sections)
+        if (!(_isBranchConfigSection(section) &&
+            section.subsection == normalizedBranchName))
           section,
     ];
     if (updatedSections.length == document.sections.length) {
@@ -2013,6 +2094,8 @@ final class GitRepository {
     String target, {
     bool create = false,
     String startPoint = 'HEAD',
+    bool track = false,
+    String? trackingRemoteName,
     bool force = false,
     GitCommitSignature? reflogActor,
     GitCommitCodec commitCodec = const GitCommitCodec(),
@@ -2033,6 +2116,13 @@ final class GitRepository {
         force: force,
         reflogActor: reflogActor,
         commitCodec: commitCodec,
+      );
+    }
+    if (track && !create) {
+      throw ArgumentError.value(
+        create,
+        'create',
+        'Tracking config can only be set when checkout creates a branch.',
       );
     }
 
@@ -2089,6 +2179,21 @@ final class GitRepository {
             '${_describeReflogLocation(currentHeadReference, currentHeadObjectId)} '
             'to ${targetObjectId.hex}',
       );
+    }
+
+    if (track && targetReferenceName != null) {
+      final inferredTracking = _inferBranchTrackingForCheckout(
+        targetReferenceName: targetReferenceName,
+        startPoint: startPoint,
+        trackingRemoteName: trackingRemoteName,
+      );
+      if (inferredTracking == null) {
+        throw StateError(
+          'checkout(..., track: true) requires a remote-tracking startPoint '
+          'or an explicit trackingRemoteName.',
+        );
+      }
+      await setBranchTracking(inferredTracking);
     }
 
     return GitCheckoutResult(
@@ -4127,6 +4232,45 @@ final class GitRepository {
     return section.name == 'remote' && section.subsection != null;
   }
 
+  static bool _isBranchConfigSection(_GitConfigSection section) {
+    return section.name == 'branch' && section.subsection != null;
+  }
+
+  static GitBranchTracking? _branchTrackingFromConfigSection(
+    _GitConfigSection section,
+  ) {
+    String? remoteName;
+    String? mergeReferenceName;
+
+    for (final line in section.bodyLines) {
+      final keyValue = _parseConfigKeyValue(line);
+      if (keyValue == null) {
+        continue;
+      }
+      switch (keyValue.key) {
+        case 'remote':
+          remoteName = keyValue.value;
+        case 'merge':
+          mergeReferenceName = keyValue.value;
+      }
+    }
+
+    if (remoteName == null ||
+        remoteName.isEmpty ||
+        mergeReferenceName == null ||
+        mergeReferenceName.isEmpty) {
+      return null;
+    }
+
+    final referenceName = _normalizeBranchReferenceName(section.subsection!);
+    return GitBranchTracking(
+      branchName: section.subsection!,
+      referenceName: referenceName,
+      remoteName: remoteName,
+      mergeReferenceName: mergeReferenceName,
+    );
+  }
+
   static GitRemote _remoteFromConfigSection(_GitConfigSection section) {
     final fetchRefSpecs = <GitRefSpec>[];
     final httpHeaders = <String, String>{};
@@ -4198,6 +4342,20 @@ final class GitRepository {
         if (remote.sshPassword != null) '\tsshPassword = ${remote.sshPassword}',
         for (final fetchRefSpec in remote.fetchRefSpecs)
           '\tfetch = ${fetchRefSpec.storageValue}',
+      ],
+    );
+  }
+
+  static _GitConfigSection _buildBranchConfigSection(
+    GitBranchTracking tracking,
+  ) {
+    return _GitConfigSection(
+      headerLine: '[branch "${tracking.branchName}"]',
+      name: 'branch',
+      subsection: tracking.branchName,
+      bodyLines: [
+        '\tremote = ${tracking.remoteName}',
+        '\tmerge = ${tracking.mergeReferenceName}',
       ],
     );
   }
@@ -6792,6 +6950,46 @@ final class GitRepository {
     return referenceName.startsWith('refs/tags/')
         ? referenceName.substring('refs/tags/'.length)
         : referenceName;
+  }
+
+  static GitBranchTracking? _inferBranchTrackingForCheckout({
+    required String targetReferenceName,
+    required String startPoint,
+    String? trackingRemoteName,
+  }) {
+    final normalizedTrackingRemoteName =
+        trackingRemoteName?.trim().isEmpty ?? true
+            ? null
+            : _normalizeRemoteName(trackingRemoteName!);
+    final normalizedStartPoint = startPoint.trim();
+
+    if (normalizedStartPoint.startsWith('refs/remotes/')) {
+      final remainder = normalizedStartPoint.substring('refs/remotes/'.length);
+      final separatorIndex = remainder.indexOf('/');
+      if (separatorIndex <= 0 || separatorIndex == remainder.length - 1) {
+        return null;
+      }
+      final remoteName = normalizedTrackingRemoteName ??
+          _normalizeRemoteName(remainder.substring(0, separatorIndex));
+      final mergeReferenceName =
+          'refs/heads/${remainder.substring(separatorIndex + 1)}';
+      return GitBranchTracking(
+        branchName: _branchShortName(targetReferenceName),
+        referenceName: targetReferenceName,
+        remoteName: remoteName,
+        mergeReferenceName: mergeReferenceName,
+      );
+    }
+
+    if (normalizedTrackingRemoteName == null) {
+      return null;
+    }
+    return GitBranchTracking(
+      branchName: _branchShortName(targetReferenceName),
+      referenceName: targetReferenceName,
+      remoteName: normalizedTrackingRemoteName,
+      mergeReferenceName: targetReferenceName,
+    );
   }
 
   Future<String?> _resolveCheckoutBranchReferenceName(String target) async {

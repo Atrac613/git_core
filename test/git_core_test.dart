@@ -2908,6 +2908,35 @@ void main() {
       expect(topicReference!.objectId, commitId);
     });
 
+    test('creates a tracking branch from a remote-tracking start point',
+        () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      await File(p.join(fixture.workTree.path, 'README.md')).writeAsString(
+        'hello\n',
+      );
+      await repository.add(['README.md']);
+      final commitId = await repository.commit(
+        author: _signature(1700000000),
+        message: 'Initial commit\n',
+      );
+      await repository.writeRemoteReference('origin', 'main', commitId);
+
+      await repository.checkout(
+        'topic',
+        create: true,
+        startPoint: 'refs/remotes/origin/main',
+        track: true,
+      );
+      final tracking = await repository.branchTracking('topic');
+
+      expect(tracking, isNotNull);
+      expect(tracking!.remoteName, 'origin');
+      expect(tracking.mergeReferenceName, 'refs/heads/main');
+    });
+
     test('supports detached HEAD checkouts', () async {
       final fixture = await _createWorkTreeRepository();
       addTearDown(() => fixture.workTree.delete(recursive: true));
@@ -3691,6 +3720,33 @@ void main() {
       expect(configContents, contains('[core]'));
       expect(configContents, contains('repositoryformatversion = 0'));
       expect(configContents, contains('[remote "origin"]'));
+    });
+
+    test('writes, reads, and deletes branch tracking config', () async {
+      final fixture = await _createWorkTreeRepository();
+      addTearDown(() => fixture.workTree.delete(recursive: true));
+
+      final repository = fixture.repository;
+      final tracking = await repository.setBranchTracking(
+        const GitBranchTracking(
+          branchName: 'main',
+          referenceName: 'refs/heads/main',
+          remoteName: 'origin',
+          mergeReferenceName: 'refs/heads/main',
+        ),
+      );
+      final restored = await repository.branchTracking('main');
+      final deleted = await repository.deleteBranchTracking('main');
+      final configContents =
+          await File(repository.configFilePath).readAsString();
+
+      expect(tracking.referenceName, 'refs/heads/main');
+      expect(restored, isNotNull);
+      expect(restored!.remoteName, 'origin');
+      expect(restored.mergeReferenceName, 'refs/heads/main');
+      expect(deleted, isTrue);
+      expect(await repository.branchTracking('main'), isNull);
+      expect(configContents, isNot(contains('[branch "main"]')));
     });
 
     test('writes, lists, and deletes remote tracking references', () async {
@@ -5078,6 +5134,7 @@ void main() {
         clonePath,
       );
       final repository = (await GitRepository.discover(result.path))!;
+      final tracking = await repository.branchTracking('main');
 
       expect(result.referenceName, 'refs/heads/main');
       expect(result.objectId, commitId);
@@ -5093,6 +5150,9 @@ void main() {
       );
       expect((await repository.remote('origin'))?.url,
           remoteFixture.directory.path);
+      expect(tracking, isNotNull);
+      expect(tracking!.remoteName, 'origin');
+      expect(tracking.mergeReferenceName, 'refs/heads/main');
     });
 
     test('clones an explicit remote branch', () async {
