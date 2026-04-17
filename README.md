@@ -1,156 +1,161 @@
 # git_core
 
-A pure Dart foundation for reading and writing Git repositories and objects.
+[![CI](https://github.com/Atrac613/git_core/actions/workflows/dart.yml/badge.svg)](https://github.com/Atrac613/git_core/actions/workflows/dart.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`git_core` is intended to grow from Git plumbing primitives upward:
+`git_core` is a pure Dart Git plumbing library for reading and writing Git
+repositories, object databases, refs, indexes, packs, and structured local or
+remote workflows without shelling out to the `git` CLI.
 
-- repository layout and discovery
-- object ids and object typing
-- loose object read/write
-- refs and symbolic refs
-- packfile support
+It is designed as a foundation layer for tools, agents, editors, and other
+packages that need Git behavior in-process and in Dart.
 
 ## Status
 
-This package is in the foundational plumbing stage. The current API focuses on
-stable value objects, repository layout, repository discovery, and loose object
-read/write plus file-based ref storage, git index read/write, working tree
-staging helpers, staged tree writing, commit/tree parsing, packfile and pack
-index encoding/decoding, commit writing, delta application, thin-pack base
-resolution, and minimal porcelain-style `add(...)`, `commit(...)`, and
-`status(...)` flows plus inspection helpers like `lsFiles(...)`,
-`revParse(...)`, `show(...)`, `diff(...)`, `log(...)`, `checkIgnore(...)`,
-`reflog(...)`, and `mergeBase(...)` plus deterministic and 3-way work tree
-patch application through `apply(...)`, structured conflict results for agents,
-and unified diff parsing/encoding through `GitDiffCodec` plus focused
-`branch(...)`, `branches(...)`, and `checkout(...)` support plus
-`reset(...)` / `restore(...)` history editing helpers plus linked
-`worktree(...)` planning with dry-run operation results plus `stash(...)` /
-`stashApply(...)`, pathspec-aware file filtering, ignore-aware listings, reflog
-reading, `mergeContinue(...)` / `mergeAbort()` and `applyAbort()` recovery
-helpers, and `GitCommitSignature` date override helpers, plus remote
-configuration and remote-tracking ref helpers, plus filesystem-remote
-`fetch(...)` / `push(...)` / fast-forward `pull(...)` plumbing plus basic
-filesystem `clone(...)`, static and smart HTTP fetch/clone/pull flows, SSH
-fetch/push/clone support, and text-oriented `merge(...)`, including pack-backed
-repository object reads, pack import/export flows, missing-object transfer
-negotiation for filesystem remotes, and conflict-first patch fallback behavior,
-rather than shelling out to the Git CLI.
+This repository is public, but it is still not ready for use.
 
-## Initial API
+What it is:
+
+- A pure Dart, platform-neutral Git core
+- A structured API around repositories, objects, refs, indexes, packs, and
+  conflict-aware workflows
+- Suitable for agentic and application use cases that need deterministic result
+  objects instead of parsing CLI output
+
+What it is not:
+
+- A full drop-in replacement for every `git` porcelain command
+- A hosting server or background Git daemon
+- A promise of byte-for-byte CLI parity for every obscure Git edge case
+
+## Highlights
+
+- Loose object, tree, commit, tag, ref, reflog, and index read/write support
+- Packfile encode/decode, pack index support, and thin-pack base resolution
+- SHA-1 and SHA-256 repository support
+- Everyday repository operations such as `add(...)`, `commit(...)`,
+  `status(...)`, `lsFiles(...)`, `revParse(...)`, `show(...)`, `diff(...)`,
+  `log(...)`, `checkIgnore(...)`, and `mergeBase(...)`
+- Worktree mutation helpers including `apply(...)`, `branch(...)`,
+  `checkout(...)`, `reset(...)`, `restore(...)`, `stash(...)`, `merge(...)`,
+  and `worktree(...)`
+- Conflict-aware result models and recovery helpers like `mergeContinue(...)`,
+  `mergeAbort()`, and `applyAbort()`
+- Remote configuration, tracking branches, and `fetch(...)`, `push(...)`,
+  `pull(...)`, and `clone(...)` over filesystem, static HTTP, smart HTTP, and
+  SSH transports
+- SSH host verification via `known_hosts` or explicit host fingerprints
+
+## Getting Started
+
+Add the package from pub.dev:
+
+```bash
+dart pub add git_core
+```
+
+Or declare it in `pubspec.yaml`:
+
+```yaml
+dependencies:
+  git_core: ^0.1.0-dev.1
+```
+
+If you need unreleased commits before the next publish, you can depend on the
+GitHub repository directly:
+
+```yaml
+dependencies:
+  git_core:
+    git:
+      url: git@github.com:Atrac613/git_core.git
+```
+
+Then import the package:
 
 ```dart
 import 'package:git_core/git_core.dart';
-
-final repo = await GitRepository.discover('/projects/example/lib');
-final object = GitObject.blob('hello'.codeUnits);
-final head = GitReference.symbolic('HEAD', 'refs/heads/main');
-final pack = GitPack(entries: [GitPackObjectEntry(object)]);
-final packBytes = const GitPackCodec().encode(pack);
-final index = const GitPackIndexCodec().build(
-  packBytes,
-  objectIdsInPackOrder: [object.id()],
-);
-final delta = GitDelta(
-  baseSize: 5,
-  resultSize: 11,
-  instructions: [
-    const GitDeltaCopyInstruction(offset: 0, size: 5),
-    GitDeltaInsertInstruction(' world'.codeUnits),
-  ],
-);
-
-print(repo?.gitDirectoryPath);
-print(object.id().hex);
-print(packBytes.length);
-print(index.objectCount);
-print(String.fromCharCodes(const GitDeltaCodec().apply(
-  'hello'.codeUnits,
-  GitDeltaCodec().encode(delta),
-)));
-
-if (repo != null) {
-  final objectId = await repo.writeLooseObject(object);
-  final restored = await repo.readLooseObject(objectId);
-  await repo.writeReference(GitReference.direct('refs/heads/main', objectId));
-  await repo.writeReference(GitReference.symbolic('HEAD', 'refs/heads/main'));
-  print(restored?.size);
-  print((await repo.resolveReferenceObjectId('HEAD'))?.hex);
-}
-
-print(head.name);
 ```
 
-## Roadmap
+To clone the repository itself for local development:
 
-### Delivered foundation
+```bash
+git clone git@github.com:Atrac613/git_core.git
+```
 
-- [x] Repository and object database primitives
-  Repository discovery, object ids, loose object read/write, refs, commit/tree
-  parsing, packfile support, pack indexes, and thin-pack base resolution.
-- [x] Index support
-  Read and write `.git/index`, model index entries and stages, and preserve stat
-  metadata needed for staging changes.
-- [x] Working tree plumbing
-  Add focused APIs for hashing files from the working tree, updating index
-  entries, and writing trees from staged content.
-- [x] Commit plumbing
-  Implement `write-tree` / `commit-tree` style flows, HEAD parent resolution,
-  and ref updates needed to create commits safely.
-- [x] Basic porcelain
-  Build minimal `add(...)`, `commit(...)`, and status-style APIs on top of the
-  plumbing layers without depending on the `git` CLI.
-- [x] Everyday inspection commands
-  Expand beyond `status(...)`, `lsFiles(...)`, `revParse(...)`, and `show(...)`
-  with `diff(...)`, `log(...)`, `checkIgnore(...)`, and `mergeBase(...)` on top
-  of the index, working tree, and commit plumbing.
-- [x] Patch application and conflict reporting
-  Add `apply(...)` support, starting with deterministic patch application and
-  growing into 3-way apply plus structured conflict results for agents.
-- [x] Branch and checkout flows
-  Add `branch(...)` plus `switch(...)` / `checkout(...)` style behavior for ref
-  changes and working tree updates.
-- [x] History editing
-  Add `reset(...)` and `restore(...)` support on top of refs, index, and
-  working tree plumbing, starting with the core `soft`, `mixed`, and `hard`
-  behaviors.
-- [x] Agent-safe workspace flows
-  Add `worktree(...)`, dry-run modes, stable ordering, atomic updates, and
-  structured operation results so coding agents can make and recover from
-  changes safely.
-- [x] Remote transport and sync
-  Implement the remote plumbing needed for `fetch(...)`, `push(...)`, and
-  `pull(...)`, including remote refs, pack negotiation, fetch/upload flows, and
-  safe local integration points.
-- [x] Integration commands
-  Add `merge(...)` and `clone(...)` once remote transport and local commit/index
-  plumbing are stable enough to support them cleanly.
-- [x] Follow-up ergonomics
-  Expand pathspec handling, ignore integration, reflog support, `stash(...)`,
-  author/date overrides, and other quality-of-life behaviors after the basic
-  flow works.
+## Quick Start
 
-### Next roadmap
+```dart
+import 'dart:convert';
 
-- [x] Merge and patch completeness
-  Support unrelated histories, binary patch application, richer file mode
-  transitions, and better non-text fallbacks for `merge(...)` and `apply(...)`.
-- [x] Remote refspec and transport parity
-  Expand `push(...)` / `fetch(...)` refspec handling with wildcard and delete
-  flows, then grow beyond filesystem remotes with transport abstraction that
-  can support HTTP and SSH later.
-- [x] Stash and recovery workflows
-  Build on `stash(...)` / `stashApply(...)` with list/drop/pop style helpers,
-  better recovery flows, and deeper reflog-oriented ergonomics.
-- [x] Ref and revision ergonomics
-  Add focused APIs for tags, richer revision selectors, and higher-level ref
-  listing/query helpers without collapsing back into shelling out to `git`.
-- [x] Conflict and index parity
-  Preserve and expose more of Git's conflicted index model so merge, apply,
-  stash, and future recovery APIs can round-trip unresolved states cleanly.
-- [x] Compatibility and fixture depth
-  Broaden test coverage around SHA-256 repositories, packed-only repositories,
-  larger fixture graphs, and cross-platform filesystem edge cases.
+import 'package:git_core/git_core.dart';
+
+Future<void> inspectRepository() async {
+  final repo = await GitRepository.discover('/projects/example');
+  if (repo == null) return;
+
+  final head = await repo.resolveReferenceObjectId('HEAD');
+  final status = await repo.status();
+  final log = await repo.log('HEAD', maxCount: 5);
+  final diff = await repo.diff(includeUntracked: true);
+
+  print(head?.hex);
+  print(status.entries.length);
+  print(log.map((entry) => entry.commit.message).join('\n---\n'));
+  print(diff.entries.length);
+}
+
+Future<void> writeObject() async {
+  final object = GitObject.blob(utf8.encode('hello\n'));
+  print(object.id().hex);
+}
+```
+
+For a runnable inspect-and-print example, see
+[`example/basic.dart`](example/basic.dart).
+
+## Public API
+
+The main public surface lives in [`lib/git_core.dart`](lib/git_core.dart).
+
+Primary types:
+
+- `GitRepository`: repository discovery, refs, index, working tree, local
+  workflows, remote sync, recovery helpers, and transport-aware operations
+- `GitObject`, `GitObjectId`, `GitObjectType`: object modeling and identity
+- `GitReference`, `GitReferenceInfo`, `GitBranch`, `GitTag`: refs and symbolic
+  ref abstractions
+- `GitIndex`, `GitIndexCodec`: staged entry modeling and raw index encoding
+- `GitPack`, `GitPackCodec`, `GitPackIndex`, `GitPackIndexCodec`,
+  `GitPackResolver`: packfile support
+- `GitDiff*`, `GitApply*`, `GitMerge*`, `GitStatus*`, `GitStash*`,
+  `GitFetch*`, `GitPush*`, `GitPull*`, `GitCheckout*`, `GitReset*`,
+  `GitRestore*`, and `GitWorktree*`: structured operation result models
+
+Representative repository methods:
+
+- Repository inspection: `status(...)`, `lsFiles(...)`, `revParse(...)`,
+  `show(...)`, `diff(...)`, `log(...)`, `reflog(...)`, `checkIgnore(...)`,
+  `mergeBase(...)`
+- Local updates: `add(...)`, `commit(...)`, `apply(...)`, `branch(...)`,
+  `checkout(...)`, `reset(...)`, `restore(...)`, `stash(...)`, `merge(...)`,
+  `worktree(...)`
+- Recovery: `mergeContinue(...)`, `mergeAbort()`, `applyAbort()`
+- Remotes and sync: `setRemote(...)`, `remote(...)`, `branchTracking(...)`,
+  `fetch(...)`, `push(...)`, `pull(...)`, `pullCurrent(...)`, `clone(...)`
+
+## Current Scope
+
+Implemented areas include:
+
+- Repository discovery for bare, worktree, and linked-worktree layouts
+- Object database operations for blobs, trees, commits, tags, and packs
+- Index parsing and staging behavior with conflict stage preservation
+- Structured patch application, 3-way fallback, and merge conflict reporting
+- Local branch, checkout, reset, restore, stash, merge, and worktree flows
+- Remote sync over filesystem, HTTP, and SSH with branch tracking and dry-run
+  support
+- Agent-safe operation results that avoid forcing callers to parse raw CLI text
 
 ## Benchmarking
 
@@ -164,7 +169,38 @@ The script creates temporary repositories, builds a deeper history, optionally
 packs the remote object store, and reports average/min/max timings for
 `fetch(...)` and `clone(...)`.
 
+## Development
+
+Run the standard verification set locally:
+
+```bash
+dart format .
+dart analyze
+dart test
+dart run example/basic.dart /path/to/repository
+```
+
+GitHub Actions also validates pushes to `main` and pull requests with:
+
+- `dart format --output=none --set-exit-if-changed .`
+- `dart analyze`
+- `dart test`
+
+## Roadmap
+
+Likely next areas of expansion are:
+
+- Further transport hardening, capability negotiation, and protocol parity
+- More fixture depth around larger repositories and failure-path coverage
+- Additional documentation and examples for embedding `git_core` in higher
+  level tools
+
 ## Contributing
 
-Commit messages should be written in English and follow the Conventional
-Commits format described in [CONTRIBUTING.md](./CONTRIBUTING.md).
+Issues and pull requests are welcome. For local contributor workflow details,
+see [`AGENTS.md`](AGENTS.md) and commit message guidance in
+[`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+## License
+
+This project is available under the [MIT License](LICENSE).

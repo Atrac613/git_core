@@ -1,7 +1,9 @@
 name: git_core
 description: A pure Dart foundation for reading and writing Git repositories and objects.
 version: 0.1.0-dev.1
-publish_to: none
+homepage: https://github.com/Atrac613/git_core
+repository: https://github.com/Atrac613/git_core
+issue_tracker: https://github.com/Atrac613/git_core/issues
 
 environment:
   sdk: ">=3.3.0 <4.0.0"
